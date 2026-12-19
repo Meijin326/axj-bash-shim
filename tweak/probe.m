@@ -473,8 +473,29 @@ static size_t probe_cccrypt_replace(int op, int alg, int options, const void *ke
 }
 
 static void (*g_orig_abort)(void);
+// 已知 App 网络层(BoringSSL)在假响应下会走断言，返回地址 y+0x2112ec / y+0x210e74
+// （调用链全在 y+1e8xxx..y+2e4xxx 的 C++ 网络库，与 JSON 解析无关）。
+// 对这些点直接跳过 abort，让 App 继续渲染页面。
 static void probe_abort_replace(void) {
-    probe_log("ABORT pid=%d", getpid());
+    void *bt[24];
+    int n = backtrace(bt, 24);
+    uintptr_t base = probe_yoy_base();
+    int skip = 0;
+    unsigned long hit = 0;
+    for (int i = 0; i < n; i++) {
+        uintptr_t a = (uintptr_t)bt[i];
+        if (base != 0 && a >= base && a < base + 0x600000) {
+            unsigned long off = (unsigned long)(a - base);
+            if (off == 0x2112ec || off == 0x2112f0 || off == 0x210e74 || off == 0x210e78) {
+                skip = 1; hit = off; break;
+            }
+        }
+    }
+    probe_log("ABORT pid=%d skip=%d hit=%lx", getpid(), skip, hit);
+    if (skip) {
+        probe_bt("abort-skip");
+        return;
+    }
     probe_bt("abort");
     if (g_orig_abort) g_orig_abort();
     _exit(134);
