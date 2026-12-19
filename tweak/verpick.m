@@ -389,7 +389,7 @@ static void vp_dump_groups(id vc) {
             if (arr) gn = (int)arr.count;
         }
         long nr = (long)rows.count;
-        vp_log("  rows n=%ld", nr);
+        vp_log("  rows n=%ld arrN=%d", nr, gn);
         // 只把前 2 组完整打出来（后 6 组行数多，看结构即可）
         long lim = (gidx < 2) ? nr : (nr > 0 ? 1 : 0);
         for (long i = 0; i < lim; i++) {
