@@ -32,7 +32,7 @@
 #define PROBE_LOG_A "/var/mobile/axjprobe.log"
 #define PROBE_LOG_B "/tmp/axjprobe.log"
 
-static uint8_t g_probe_scratch[64] __attribute__((aligned(16)));
+static uint8_t g_probe_scratch[64] __attribute__((aligned(16), unused));
 
 static const char *probe_log_path(void) {
     static char chosen[256];
@@ -138,7 +138,7 @@ static void *probe_thread(void *arg) {
 }
 
 #if !defined(__arm64e__)
-static void probe_dump_fp(uint64_t fp) {
+static void __attribute__((unused)) probe_dump_fp(uint64_t fp) {
     for (int k = 0; k < 16 && fp != 0; k++) {
         uint64_t prev = 0, lr = 0;
         if (!probe_rd(fp, &prev, 8)) break;
@@ -149,7 +149,7 @@ static void probe_dump_fp(uint64_t fp) {
     }
 }
 
-static void probe_sig(int sig, siginfo_t *info, void *uctx) {
+static void __attribute__((unused)) probe_sig(int sig, siginfo_t *info, void *uctx) {
     ucontext_t *uc = (ucontext_t *)uctx;
     if (uc == NULL || uc->uc_mcontext == NULL) {
         probe_log("SIG %d no mcontext pid=%d", sig, getpid());
@@ -209,7 +209,7 @@ static void probe_sig(int sig, siginfo_t *info, void *uctx) {
     raise(sig);
 }
 
-static void probe_install(void) {
+static void __attribute__((unused)) probe_install(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = probe_sig;
