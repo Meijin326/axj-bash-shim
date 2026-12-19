@@ -243,27 +243,210 @@ static NSInteger vp_major(NSString *label) {
 @implementation VPEntry
 @end
 
+// ---------------------------------------------------------------- 合成版本目录 (13..27)
+//
+// 原版 App 的版本数据只有 iOS 13..6 的 96 个 tuple（运行期实测：_groups / +ZbRBQUYRL
+// 都只有 13..6）。tuple 形状（每行 6 个字段）：
+//   rows[i]  = 显示/传出的版本串，如 "13.2.3"
+//   arr[0]   = "605.1.15"   (webkit)
+//   arr[1]   = "604.1"      (safari)
+//   arr[2]   = "13.0.3"     (cfnetwork/其它)
+//   arr[3]   = "17B111"     (build)
+//   arr[4]   = "15E148"     (baseband)
+// 选中版本时：block(section,row,value) -> [deviceEnv setSystemVersion:value]
+//   -> +[gYCnMNGZ BnaEM...:value] 在 +[gYCnMNGZ ZbRBQUYRL] 目录里按 value 找到行，
+//      取 5 条并行数组填 pFGsFy 对象。
+// 因此：显示层由本文件自建（27/26/18/17/16/15/14/13），查表层把 +ZbRBQUYRL
+// 劫持成合成目录（含 13 原版组 + 14..17 合成组），18/26/27 传出的 value 取自
+// iOS 17 的行，所以查表一定命中 17 的 tuple，实际身份版本必然 <= 17。
+// 14..17 版本串与 build 取自 patch_dylib5.py（YOY.dylib 引擎表已覆盖这些版本）。
+
+static const char *kV14[] = {"14.8","14.7.1","14.7","14.6","14.5","14.4","14.3","14.2","14.1","14.0"};
+static const char *kB14[] = {"18H17","18G82","18G68","18F72","18E199","18D52","18C66","18B92","18A8395","18A373"};
+static const char *kV15[] = {"15.8","15.7.1","15.7","15.6.1","15.6","15.5","15.4","15.3","15.2","15.1","15.0.2","15.0"};
+static const char *kB15[] = {"19H384","19H115","19H12","19G82","19G71","19F77","19E241","19D50","19C56","19B74","19A404","19A339"};
+static const char *kV16[] = {"16.7.2","16.7.1","16.7","16.6","16.5","16.4","16.3","16.2","16.1.1","16.1","16.0.2","16.0"};
+static const char *kB16[] = {"20H115","20H30","20H19","20G75","20F66","20E247","20D47","20C65","20B101","20B82","20A380","20A362"};
+static const char *kV17[] = {"17.7","17.6.1","17.6","17.5","17.4","17.3","17.2.1","17.2","17.1.1","17.1","17.0.1","17.0"};
+static const char *kB17[] = {"21H71","21G93","21G80","21F80","21E219","21D50","21C66","21C62","21B91","21B80","21A340","21A328"};
+// 18/26/27 仅做外观显示，value 一律钳到 17 组同一行
+static const char *kV18[] = {"18.7","18.6","18.5","18.4","18.3","18.2","18.1.1","18.1","18.0.1","18.0"};
+static const char *kV26[] = {"26.4","26.3","26.2","26.1","26.0"};
+static const char *kV27[] = {"27.0.1","27.0"};
+
+#import <objc/message.h>
+
+static id (*vp_orig_catalog)(id, SEL);
+
+static Class vp_ver_class(void) {
+    return objc_getClass("gYCnMNGZtUPLhkOEwpMnppksRbNZTpyhdfbtDSCl");
+}
+
+static NSArray *vp_str_array(const char *const *arr, size_t n) {
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:n];
+    for (size_t i = 0; i < n; i++) [a addObject:[NSString stringWithUTF8String:arr[i]]];
+    return a;
+}
+
+// 从原版目录里找 iOS 13 组（含 rows 与 5 条 tuple 数组），作为 13 组与字段模板
+static id vp_find_orig13(NSArray *origCat) {
+    for (id g in origCat) {
+        NSString *lab = vp_str_of(g, VP_SEL_LABEL);
+        if (vp_major(lab) == 13) {
+            id r = vp_call_obj(g, VP_SEL_ROWS);
+            if ([r isKindOfClass:[NSArray class]] && [(NSArray *)r count] > 0) return g;
+        }
+    }
+    return nil;
+}
+
+static void vp_set_obj(id obj, const char *selName, id val) {
+    SEL s = sel_registerName(selName);
+    if ([obj respondsToSelector:s]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(obj, s, val);
+    }
+}
+
+// 造一个合成组对象（gYCnMNGZ 实例），rows 与 5 条数组等长
+static id vp_make_group(Class cls, NSString *label, NSArray *rows,
+                        NSArray *a0, NSArray *a1, NSArray *a2, NSArray *a3, NSArray *a4) {
+    id g = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+    g = ((id (*)(id, SEL))objc_msgSend)(g, sel_registerName("init"));
+    if (g == nil) return nil;
+    vp_set_obj(g, "setTheojRJwVaYVRPhRvLprwmNQJsVDUlZRTPzBPjNv:", label);
+    vp_set_obj(g, "setBKUzXkYeElqHVKDUDRazsjKaJnIPwNyvQIkwBwlW:", label);
+    vp_set_obj(g, "setNJBJBszfFUGEzPJBVhxIggoNkYyJNJjYIuRhioHK:", rows);
+    vp_set_obj(g, "setNNXQFrkBJriShsBjDKeRaYvXPUKftfBzhRTbrMor:", a0);
+    vp_set_obj(g, "setBPHEOHxYOHwpiaWBxjxqOKVzusOiPyPRAQizNyHQ:", a1);
+    vp_set_obj(g, "setIPaElWwKDsgirmXpCsJxQWvzFYBcKsOdIfESwyBV:", a2);
+    vp_set_obj(g, "setJiYHnRwtqhbmbIHTNTglxvUmZvVFVxPyPvSmTulp:", a3);
+    vp_set_obj(g, "setovQjgbfvndXARTdhTFPiNeSmsGsVjJHLsUGWkaKv:", a4);
+    return g;
+}
+
+// 用固定常量填 5 条数组（a0/a1/a4 固定，a3=build 每行不同，a2 用该行版本串）
+static NSArray *vp_fill_tuple(NSArray *rows, const char *const *builds, const char *a0s, const char *a1s, const char *a4s,
+                              NSMutableArray **o0, NSMutableArray **o1, NSMutableArray **o2, NSMutableArray **o3, NSMutableArray **o4) {
+    NSMutableArray *m0 = [NSMutableArray array], *m1 = [NSMutableArray array], *m2 = [NSMutableArray array],
+                   *m3 = [NSMutableArray array], *m4 = [NSMutableArray array];
+    NSString *s0 = [NSString stringWithUTF8String:a0s];
+    NSString *s1 = [NSString stringWithUTF8String:a1s];
+    NSString *s4 = [NSString stringWithUTF8String:a4s];
+    NSUInteger n = rows.count;
+    for (NSUInteger i = 0; i < n; i++) {
+        [m0 addObject:s0];
+        [m1 addObject:s1];
+        [m2 addObject:rows[i]];
+        NSString *bd = [NSString stringWithUTF8String:builds[i]];
+        [m3 addObject:bd];
+        [m4 addObject:s4];
+    }
+    *o0 = m0; *o1 = m1; *o2 = m2; *o3 = m3; *o4 = m4;
+    return m3;
+}
+
+static id s_vp_cat = nil;          // 合成目录（同时是 vp_entries 的数据模板）
+
+// 构建合成目录：13 用原版组(直接从原版 +ZbRBQUYRL 取)，14..17 用合成组。
+// 在原版目录不可用时返回 nil（调用方回退）。
+static NSArray *vp_build_catalog(NSArray *origCat) {
+    if (s_vp_cat != nil) return (NSArray *)s_vp_cat;
+    id g13 = vp_find_orig13(origCat);
+    if (g13 == nil) return nil;
+    Class cls = vp_ver_class();
+    if (cls == NULL) return nil;
+
+    id rows13o = vp_call_obj(g13, VP_SEL_ROWS);
+    NSArray *rows13 = [rows13o isKindOfClass:[NSArray class]] ? (NSArray *)rows13o : nil;
+    if (rows13.count == 0) return nil;
+    // 13 组原样放进目录（BnaEM 查 13.x 用它自己的数组）
+    NSMutableArray *out = [NSMutableArray array];
+    [out addObject:g13];
+
+    // 14..17 合成组
+    struct { const char *const *v; const char *const *b; size_t n; const char *lab; } grp[4] = {
+        { kV14, kB14, sizeof(kV14)/sizeof(kV14[0]), "IOS 14" },
+        { kV15, kB15, sizeof(kV15)/sizeof(kV15[0]), "IOS 15" },
+        { kV16, kB16, sizeof(kV16)/sizeof(kV16[0]), "IOS 16" },
+        { kV17, kB17, sizeof(kV17)/sizeof(kV17[0]), "IOS 17" },
+    };
+    for (int k = 0; k < 4; k++) {
+        NSArray *rows = vp_str_array(grp[k].v, grp[k].n);
+        NSMutableArray *o0, *o1, *o2, *o3, *o4;
+        vp_fill_tuple(rows, grp[k].b, "605.1.15", "604.1", "15E148", &o0, &o1, &o2, &o3, &o4);
+        id g = vp_make_group(cls, [NSString stringWithUTF8String:grp[k].lab], rows, o0, o1, o2, o3, o4);
+        if (g != nil) [out addObject:g];
+    }
+    s_vp_cat = out;
+    vp_log("synth catalog built n=%lu (13 orig + 14/15/16/17)", (unsigned long)out.count);
+    return out;
+}
+
 // 读取当前 _groups 并转换为显示用条目；不可用返回 nil（调用方回退原实现）
 static NSArray *vp_entries(id vc) {
+    // ---- 优先：合成视图 27/26/18/17/16/15/14/13 ----
+    {
+        static int tried = 0;
+        Class cls = vp_ver_class();
+        if (cls != NULL && s_vp_cat == nil && !tried && vp_orig_catalog != NULL) {
+            tried = 1;
+            @try {
+                id orig = vp_orig_catalog((id)cls, sel_registerName("ZbRBQUYRLqrpbPnJWXpbeTYnqKJReATFKjQBUiMM"));
+                NSArray *cat = vp_build_catalog([orig isKindOfClass:[NSArray class]] ? (NSArray *)orig : nil);
+                vp_log("orig catalog n=%lu synth=%s", (unsigned long)([orig isKindOfClass:[NSArray class]] ? [(NSArray *)orig count] : 0),
+                       cat ? "yes" : "no");
+            } @catch (NSException *e) {
+                vp_log("catalog build exception: %s", [[e description] UTF8String] ?: "?");
+            }
+        }
+        if (s_vp_cat != nil) {
+            // 只有 13 组原样使用 csv 行；14..17 用表；18/26/27 显示用表、value 钳到 17 组
+            id g13 = [(NSArray *)s_vp_cat objectAtIndex:0];
+            NSArray *rows13 = (NSArray *)vp_call_obj(g13, VP_SEL_ROWS);
+            VPEntry *e13 = [[VPEntry alloc] init];
+            e13.group = g13; e13.label = @"IOS 13"; e13.major = 13;
+            e13.rows = rows13 ?: @[]; e13.clamped = NO;
+
+            NSArray *rows17 = vp_str_array(kV17, sizeof(kV17)/sizeof(kV17[0]));
+
+            struct { NSInteger major; const char *const *v; size_t n; BOOL clamped; } vis[7] = {
+                { 27, kV27, sizeof(kV27)/sizeof(kV27[0]), YES },
+                { 26, kV26, sizeof(kV26)/sizeof(kV26[0]), YES },
+                { 18, kV18, sizeof(kV18)/sizeof(kV18[0]), YES },
+                { 17, kV17, sizeof(kV17)/sizeof(kV17[0]), NO },
+                { 16, kV16, sizeof(kV16)/sizeof(kV16[0]), NO },
+                { 15, kV15, sizeof(kV15)/sizeof(kV15[0]), NO },
+                { 14, kV14, sizeof(kV14)/sizeof(kV14[0]), NO },
+            };
+            NSMutableArray *list = [NSMutableArray array];
+            for (int k = 0; k < 7; k++) {
+                VPEntry *e = [[VPEntry alloc] init];
+                e.label = [NSString stringWithFormat:@"IOS %ld", (long)vis[k].major];
+                e.major = vis[k].major;
+                e.rows = vp_str_array(vis[k].v, vis[k].n);
+                e.clamped = vis[k].clamped;
+                if (vis[k].clamped) e.mapRows = rows17;
+                [list addObject:e];
+            }
+            [list addObject:e13];
+            return list;
+        }
+    }
+
+    // ---- 回退：原版 _groups（只保留 >=13） ----
     id groupsObj = vp_ivar_obj(vc, VP_OFF_GROUPS);
     if (![groupsObj isKindOfClass:[NSArray class]]) {
-        static time_t last1 = 0; time_t now = time(NULL);
-        if (now != last1) { last1 = now; vp_log("entries nil: groups=%s off=%d", groupsObj ? object_getClassName(groupsObj) : "nil", (int)vp_slot(VP_OFF_GROUPS)); }
         return nil;
     }
     NSArray *groups = (NSArray *)groupsObj;
-    if (groups.count == 0) {
-        static time_t last2 = 0; time_t now = time(NULL);
-        if (now != last2) { last2 = now; vp_log("entries nil: groups empty (off=%d)", (int)vp_slot(VP_OFF_GROUPS)); }
-        return nil;
-    }
+    if (groups.count == 0) return nil;
 
     NSMutableArray *list = [NSMutableArray array];
     for (id g in groups) {
         if (g == nil) continue;
         NSString *lab = vp_str_of(g, VP_SEL_LABEL);
         NSInteger major = vp_major(lab);
-        if (major < 13) continue;                      // 只保留 13 及以上（含未来的更高版本）
+        if (major < 13) continue;
         id rowsObj = vp_call_obj(g, VP_SEL_ROWS);
         NSArray *rows = [rowsObj isKindOfClass:[NSArray class]] ? (NSArray *)rowsObj : @[];
 
@@ -275,32 +458,16 @@ static NSArray *vp_entries(id vc) {
         [list addObject:e];
     }
     if (list.count == 0) return nil;
-
-    // 钳制基准：优先 iOS 17 分组；否则取 ≤17 里 major 最大的非空分组
     VPEntry *base = nil;
     for (VPEntry *e in list) {
         if (e.major == 17 && e.rows.count > 0) { base = e; break; }
     }
-    if (base == nil) {
-        for (VPEntry *e in list) {
-            if (e.major <= 17 && e.major >= 13 && e.rows.count > 0) {
-                if (base == nil || e.major > base.major) base = e;
-            }
-        }
-    }
     NSArray *baseRows = base ? base.rows : nil;
-
     for (VPEntry *e in list) {
-        if (e.major >= 18 && baseRows.count > 0) {
-            e.clamped = YES;
-            e.mapRows = baseRows;
-        } else {
-            e.clamped = NO;
-        }
+        if (e.major >= 18 && baseRows.count > 0) { e.clamped = YES; e.mapRows = baseRows; }
     }
-
     [list sortUsingComparator:^NSComparisonResult(VPEntry *a, VPEntry *b) {
-        if (a.major > b.major) return NSOrderedAscending;   // 大版本在前（27 在最顶）
+        if (a.major > b.major) return NSOrderedAscending;
         if (a.major < b.major) return NSOrderedDescending;
         return NSOrderedSame;
     }];
@@ -328,6 +495,19 @@ static void vp_log_snapshot(NSArray *list) {
 }
 
 // ---------------------------------------------------------------- hooks
+
+static id vp_catalog_hook(id self, SEL _cmd) {
+    @try {
+        if (s_vp_cat == nil && vp_orig_catalog != NULL) {
+            id orig = vp_orig_catalog(self, _cmd);
+            vp_build_catalog([orig isKindOfClass:[NSArray class]] ? (NSArray *)orig : nil);
+        }
+        if (s_vp_cat != nil) return s_vp_cat;
+    } @catch (NSException *e) {
+        vp_log("catalog hook exception: %s", [[e description] UTF8String] ?: "?");
+    }
+    return vp_orig_catalog ? vp_orig_catalog(self, _cmd) : nil;
+}
 
 static void (*vp_orig_viewDidLoad)(id, SEL);
 static NSInteger (*vp_orig_numSections)(id, SEL, id);
@@ -727,6 +907,22 @@ __attribute__((constructor)) static void vp_init(void) {
         m = class_getInstanceMethod(c, sel_registerName("tableView:didSelectRowAtIndexPath:"));
         if (m) { vp_orig_didSelect = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_didSelect); }
 
+        // 目录劫持：+[gYCnMNGZ ZbRBQUYRL] 返回合成目录（13 原版 + 14..17）
+        {
+            Class vc = objc_getClass("gYCnMNGZtUPLhkOEwpMnppksRbNZTpyhdfbtDSCl");
+            if (vc != NULL) {
+                SEL cs = NSSelectorFromString(@"ZbRBQUYRLqrpbPnJWXpbeTYnqKJReATFKjQBUiMM");
+                Method cm = class_getClassMethod(vc, cs);
+                if (cm != NULL) {
+                    vp_orig_catalog = (void *)method_getImplementation(cm);
+                    method_setImplementation(cm, (IMP)vp_catalog_hook);
+                    vp_log("catalog hooked at %p", vp_orig_catalog);
+                } else {
+                    vp_log("catalog class method NOT found");
+                }
+            }
+        }
+
         // 反篡改扫描绕过：dyld_image_count 对 YOY 调用返回 0
         // 注意：C 头文件里声明的名字是 _dyld_image_count（带前导下划线），
         // dlsym 必须用 "_dyld_image_count"；1.5.4 首次误用 "dyld_image_count" 没找到。
@@ -747,8 +943,6 @@ __attribute__((constructor)) static void vp_init(void) {
             vp_log("_dyld_get_image_name NOT found");
         }
         vp_log_images();
-        pthread_t catth;
-        if (pthread_create(&catth, NULL, vp_catalog_thread, NULL) == 0) pthread_detach(catth);
 
         // 诊断：hook exit/_exit/kill + 包一层 magicSettingValueChange:
         void *fex = dlsym(RTLD_DEFAULT, "exit");
