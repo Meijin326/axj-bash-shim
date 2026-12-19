@@ -242,14 +242,19 @@ static void __attribute__((unused)) probe_install(void) {
 static uintptr_t probe_yoy_base(void) {
     static uintptr_t cached = 0;
     if (cached != 0) return cached;
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (nm == NULL) continue;
-        size_t l = strlen(nm);
-        if (l >= 4 && strcmp(nm + l - 4, "/YOY") == 0) {
-            cached = (uintptr_t)_dyld_get_image_header(i);
-            return cached;
+    // 不要用 _dyld_get_image_name 的 "/YOY" 末尾匹配：verpick 的 mask hook 会把
+    // YOY.app 路径改成 /usr/lib/system/libdyld.dylib，导致这里匹配不到（base=0，
+    // DEC hook 装不上，随后走原 DEC 崩溃）。改用 _NSGetExecutablePath 精确匹配。
+    char exe[1024];
+    uint32_t exesz = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &exesz) == 0) {
+        uint32_t n = _dyld_image_count();
+        for (uint32_t i = 0; i < n; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm != NULL && strcmp(nm, exe) == 0) {
+                cached = (uintptr_t)_dyld_get_image_header(i);
+                return cached;
+            }
         }
     }
     return 0;
@@ -355,7 +360,9 @@ static id probe_yoy_b64_replace(id str) {
     return r;
 }
 
+static int g_dec_hooked = 0;
 static void probe_hook_yoy_dec(void) {
+    if (g_dec_hooked) return;
     uintptr_t b = probe_yoy_base();
     probe_log("P yoy base=%p", (void*)b);
     if (b == 0) return;
@@ -363,6 +370,27 @@ static void probe_hook_yoy_dec(void) {
     probe_log("P hooked yoy+0x68b18 -> %p", (void*)g_orig_yoy_dec);
     MSHookFunction((void *)(b + 0x945b4), (void *)probe_yoy_b64_replace, (void **)&g_orig_yoy_b64);
     probe_log("P hooked yoy+0x945b4 -> %p", (void*)g_orig_yoy_b64);
+    g_dec_hooked = 1;
+}
+
+// constructor 早期镜像可能还没注册全，延迟重试直到 hook 装上
+static void *probe_dec_retry_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 200 && !g_dec_hooked; i++) {   // 最多 ~20s
+        probe_hook_yoy_dec();
+        if (g_dec_hooked) break;
+        usleep(100000);
+    }
+    return NULL;
+}
+static void probe_install_dec_retry(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &attr, probe_dec_retry_thread, NULL) != 0)
+        probe_log("P dec retry pthread_create failed");
+    pthread_attr_destroy(&attr);
 }
 
 
@@ -593,6 +621,7 @@ __attribute__((constructor)) static void probe_init(void) {
     probe_install();
 #endif
     probe_hook_yoy_dec();
+    probe_install_dec_retry();
     probe_hook_net();
     probe_install_warm();
     probe_install_version_fetch();
