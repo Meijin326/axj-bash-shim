@@ -35,6 +35,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
+#import <execinfo.h>
 
 #define PROBE_LOG_A "/var/mobile/axjprobe.log"
 #define PROBE_LOG_B "/tmp/axjprobe.log"
@@ -369,8 +370,25 @@ static void probe_buf_hex(const char *tag, const void *buf, long n) {
     probe_log("%s", line);
 }
 
+static void probe_bt(const char *tag) {
+    void *bt[24];
+    int n = backtrace(bt, 24);
+    uintptr_t b = probe_yoy_base();
+    char line[512]; int pos = 0;
+    pos += snprintf(line + pos, sizeof(line) - pos, "BT %s n=%d", tag, n);
+    for (int i = 0; i < n && pos < (int)sizeof(line) - 24; i++) {
+        uintptr_t a = (uintptr_t)bt[i];
+        if (b != 0 && a >= b && a < b + 0x1000000)
+            pos += snprintf(line + pos, sizeof(line) - pos, " y+%lx", (unsigned long)(a - b));
+        else
+            pos += snprintf(line + pos, sizeof(line) - pos, " %p", (void *)a);
+    }
+    probe_log("%s", line);
+}
+
 static ssize_t (*g_orig_send)(int, const void *, size_t, int);
 static ssize_t probe_send_replace(int fd, const void *buf, size_t len, int flags) {
+    if (len > 100 && g_net_logs < 20) probe_bt("send");
     probe_rec("/var/mobile/axjnet_%d.bin", 'S', fd, buf, len);
     if (g_net_logs++ < 120) {
         probe_log("NET send fd=%d len=%zu", fd, len);
@@ -392,8 +410,26 @@ static ssize_t probe_recv_replace(int fd, void *buf, size_t len, int flags) {
     return r;
 }
 
+static size_t (*g_orig_cccrypt)(int op, int alg, int options, const void *key, size_t keyLen,
+                                const void *iv, const void *in, size_t inLen,
+                                void *out, size_t outAvail, size_t *outMoved);
+static size_t probe_cccrypt_replace(int op, int alg, int options, const void *key, size_t keyLen,
+                                    const void *iv, const void *in, size_t inLen,
+                                    void *out, size_t outAvail, size_t *outMoved) {
+    probe_log("CCCrypt op=%d alg=%d opt=%x keyLen=%zu inLen=%zu", op, alg, options, keyLen, inLen);
+    probe_hex("   ckey", (uintptr_t)key, keyLen < 48 ? keyLen : 48);
+    probe_hex("   civ ", (uintptr_t)iv, 16);
+    probe_hex("   cin ", (uintptr_t)in, inLen < 128 ? inLen : 128);
+    size_t r = g_orig_cccrypt(op, alg, options, key, keyLen, iv, in, inLen, out, outAvail, outMoved);
+    probe_log("CCCrypt ret=%zu moved=%zu", r, outMoved ? *outMoved : 0);
+    if (out != NULL) probe_hex("   cout", (uintptr_t)out, outAvail < 128 ? outAvail : 128);
+    return r;
+}
+
 static void probe_hook_net(void) {
     void *p;
+    p = dlsym(RTLD_DEFAULT, "CCCrypt");
+    if (p) { MSHookFunction(p, (void *)probe_cccrypt_replace, (void **)&g_orig_cccrypt); probe_log("P hooked CCCrypt"); }
     p = dlsym(RTLD_DEFAULT, "connect");
     if (p) { MSHookFunction(p, (void *)probe_connect_replace, (void **)&g_orig_connect); probe_log("P hooked connect"); }
     p = dlsym(RTLD_DEFAULT, "send");
