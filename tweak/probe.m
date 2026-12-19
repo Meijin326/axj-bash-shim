@@ -469,6 +469,30 @@ static void probe_abort_replace(void) {
     _exit(134);
 }
 
+static void *probe_warm_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 3000; i++) {   // 最多 ~30s
+        uintptr_t b = probe_aclient_base();
+        if (b != 0) {
+            probe_log("P aclient base=%p", (void *)b);
+            return NULL;
+        }
+        usleep(10000);
+    }
+    return NULL;
+}
+
+static void probe_install_warm(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &attr, probe_warm_thread, NULL) != 0) {
+        probe_log("P warm pthread_create failed");
+    }
+    pthread_attr_destroy(&attr);
+}
+
 static void probe_hook_net(void) {
     void *p;
     /* 1.4.3: 网络/CCCrypt 钩子会让 ACLIENT 反篡改检测更易崩溃，默认关闭 */
@@ -493,4 +517,5 @@ __attribute__((constructor)) static void probe_init(void) {
 #endif
     probe_hook_yoy_dec();
     probe_hook_net();
+    probe_install_warm();
 }
