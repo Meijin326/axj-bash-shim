@@ -112,8 +112,38 @@ static void vp_log(const char *fmt, ...) {
 
 // ---------------------------------------------------------------- 运行期偏移
 
+
+// 取主程序(YOY)的 image base：_dyld_get_image_header(0) 在 Dopamine 注入早期不一定
+// 指向主程序（实测曾返回 systemhook.dylib → 读 +0x4007b4 直接 SIGSEGV），
+// 所以按可执行路径在已加载镜像里查找，匹配不到再退 index 0。
+static uintptr_t axj_main_base(void) {
+    static uintptr_t cached = 0;
+    if (cached != 0) return cached;
+    char exe[1024];
+    uint32_t exesz = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &exesz) == 0) {
+        uint32_t n = _dyld_image_count();
+        for (uint32_t i = 0; i < n; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm != NULL && strcmp(nm, exe) == 0) {
+                cached = (uintptr_t)_dyld_get_image_header(i);
+                return cached;
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const char *nm = _dyld_get_image_name(i);
+            if (nm != NULL && strstr(nm, "/YOY.app/YOY") != NULL) {
+                cached = (uintptr_t)_dyld_get_image_header(i);
+                return cached;
+            }
+        }
+    }
+    cached = (uintptr_t)_dyld_get_image_header(0);
+    return cached;
+}
+
 static int32_t vp_slot(uint32_t slot) {
-    uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
+    uintptr_t base = axj_main_base();
     if (base == 0) return -1;
     return *(int32_t *)(base + VP_SLOT_BASE + slot);
 }
