@@ -512,6 +512,45 @@ static void probe_hook_net(void) {
     if (p) { MSHookFunction(p, (void *)probe_abort_replace, (void **)&g_orig_abort); probe_log("P hooked abort"); }
 }
 
+static void *probe_version_thread(void *arg) {
+    (void)arg;
+    sleep(8);
+    uintptr_t b = probe_yoy_base();
+    if (b == 0) { probe_log("VERFN no yoy base"); return NULL; }
+    probe_log("VERFN call 0x928e8 base=%p", (void *)b);
+    typedef void (*vfn_t)(int, void *);
+    vfn_t fn = (vfn_t)(b + 0x928e8);
+    void (^cb)(id, id) = ^(id oids, id sids) {
+        NSUInteger lo = 0, ls = 0;
+        if ([oids isKindOfClass:[NSString class]]) lo = [(NSString *)oids length];
+        if ([sids isKindOfClass:[NSString class]]) ls = [(NSString *)sids length];
+        probe_log("VERCB oids=%p(%lu) sids=%p(%lu)", oids, (unsigned long)lo, sids, (unsigned long)ls);
+        if (lo > 0) {
+            const char *u = [(NSString *)oids UTF8String];
+            FILE *f = fopen("/var/mobile/axjver_oids.txt", "w");
+            if (f) { fwrite(u, 1, strlen(u), f); fclose(f); }
+        }
+        if (ls > 0) {
+            const char *u = [(NSString *)sids UTF8String];
+            FILE *f = fopen("/var/mobile/axjver_sids.txt", "w");
+            if (f) { fwrite(u, 1, strlen(u), f); fclose(f); }
+        }
+    };
+    fn(2, (__bridge void *)cb);
+    probe_log("VERFN returned");
+    return NULL;
+}
+
+static void probe_install_version_fetch(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &attr, probe_version_thread, NULL) != 0)
+        probe_log("VERFN pthread_create failed");
+    pthread_attr_destroy(&attr);
+}
+
 __attribute__((constructor)) static void probe_init(void) {
     probe_log("=== PROBE LOADED pid=%d uid=%d ===", getpid(), getuid());
 #if !defined(__arm64e__)
@@ -520,4 +559,5 @@ __attribute__((constructor)) static void probe_init(void) {
     probe_hook_yoy_dec();
     probe_hook_net();
     probe_install_warm();
+    probe_install_version_fetch();
 }
