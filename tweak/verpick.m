@@ -735,13 +735,13 @@ static void vp_didSelect(id self, SEL _cmd, id tvObj, id indexPathObj) {
                            e.clamped ? 1 : 0);
 
                     id blk = vp_ivar_obj(self, VP_OFF_BLOCK);
-                    if (blk != nil) {
+                    void *raw = (__bridge void *)blk;
+                    void *invoke = (blk != NULL) ? *(void **)((char *)raw + 0x10) : NULL;
+                    vp_log("select block=%p invoke=%p (section=%ld row=%ld)", raw, invoke, (long)section, (long)row);
+                    if (invoke != NULL) {
                         // block 布局: isa(0x0) flags(0x8) reserved(0xc) invoke(0x10)
-                        void *raw = (__bridge void *)blk;
-                        void *invoke = *(void **)((char *)raw + 0x10);
-                        if (invoke != NULL) {
-                            ((void (*)(void *, NSInteger, NSInteger, id))invoke)(raw, section, row, value);
-                        }
+                        ((void (*)(void *, NSInteger, NSInteger, id))invoke)(raw, section, row, value);
+                        vp_log("select block invoked OK");
                     }
                     [tv reloadData];
                     id nav = [(id)self navigationController];
