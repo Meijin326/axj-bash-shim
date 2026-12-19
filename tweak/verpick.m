@@ -41,6 +41,7 @@
 #import <time.h>
 #import <unistd.h>
 #import <dlfcn.h>
+#import <pthread.h>
 #import <sys/stat.h>
 
 #define VP_LOG_MAX 256 * 1024
@@ -363,19 +364,11 @@ static void vp_log_raw_groups(id vc) {
 
 // 一次性 dump 原版分组对象内部结构：label/key/rows + 5 条并行数组的实际值，
 // 用于确定如何合成 iOS 14..27 分组（BnaEM...: 会按版本串在这些数组里取 build/webkit 等）。
-static void vp_dump_groups(id vc) {
-    static int done = 0;
-    if (done) return;
-    id groupsObj = vp_ivar_obj(vc, VP_OFF_GROUPS);
-    if (![groupsObj isKindOfClass:[NSArray class]]) return;
-    NSArray *groups = (NSArray *)groupsObj;
-    if (groups.count == 0) return;
-    done = 1;
-
+static void vp_dump_group_list(NSArray *groups, const char *tag, int fullGroups) {
     const char *arrSels[5] = { VP_SEL_ARR_UW, VP_SEL_ARR_US, VP_SEL_ARR_UV, VP_SEL_ARR_VC, VP_SEL_ARR_UM };
     int gidx = 0;
     for (id g in groups) {
-        vp_log("DUMP group[%d] class=%s", gidx, object_getClassName(g) ?: "?");
+        vp_log("%s group[%d] class=%s", tag, gidx, object_getClassName(g) ?: "?");
         vp_log("  label=%s key=%s", [vp_str_of(g, VP_SEL_LABEL) UTF8String] ?: "(nil)",
                [vp_str_of(g, VP_SEL_KEY) UTF8String] ?: "(nil)");
         id rowsObj = vp_call_obj(g, VP_SEL_ROWS);
@@ -390,8 +383,7 @@ static void vp_dump_groups(id vc) {
         }
         long nr = (long)rows.count;
         vp_log("  rows n=%ld arrN=%d", nr, gn);
-        // 只把前 2 组完整打出来（后 6 组行数多，看结构即可）
-        long lim = (gidx < 2) ? nr : (nr > 0 ? 1 : 0);
+        long lim = (gidx < fullGroups) ? nr : (nr > 0 ? 1 : 0);
         for (long i = 0; i < lim; i++) {
             char line[1400];
             int p = snprintf(line, sizeof(line), "  row[%ld] o=%s r=%s", i,
@@ -407,6 +399,47 @@ static void vp_dump_groups(id vc) {
         }
         gidx++;
     }
+}
+
+static void vp_dump_groups(id vc) {
+    static int done = 0;
+    if (done) return;
+    id groupsObj = vp_ivar_obj(vc, VP_OFF_GROUPS);
+    if (![groupsObj isKindOfClass:[NSArray class]]) return;
+    NSArray *groups = (NSArray *)groupsObj;
+    if (groups.count == 0) return;
+    done = 1;
+    vp_log("DUMP _groups n=%lu", (unsigned long)groups.count);
+    vp_dump_group_list(groups, "DUMP", 2);
+}
+
+// 直接调用 +[gYCnMNGZ ZbRBQUYRL]（BnaEM...: 查表用的目录）并 dump，不依赖 UI
+static void vp_dump_catalog(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    Class c = objc_getClass("gYCnMNGZtUPLhkOEwpMnppksRbNZTpyhdfbtDSCl");
+    if (c == NULL) { vp_log("catalog: class missing"); return; }
+    SEL sel = NSSelectorFromString(@"ZbRBQUYRLqrpbPnJWXpbeTYnqKJReATFKjQBUiMM");
+    if (![c respondsToSelector:sel]) { vp_log("catalog: selector missing"); return; }
+    @try {
+        id arr = ((id (*)(id, SEL))objc_msgSend)((id)c, sel);
+        vp_log("catalog arr=%p class=%s", arr, arr ? object_getClassName(arr) : "nil");
+        if ([arr isKindOfClass:[NSArray class]]) {
+            NSArray *a = (NSArray *)arr;
+            vp_log("catalog n=%lu", (unsigned long)a.count);
+            vp_dump_group_list(a, "CAT", 1);
+        }
+    } @catch (NSException *e) {
+        vp_log("catalog exception: %s", [[e description] UTF8String] ?: "?");
+    }
+}
+
+static void *vp_catalog_thread(void *arg) {
+    (void)arg;
+    sleep(6);
+    vp_dump_catalog();
+    return NULL;
 }
 
 static NSInteger vp_numSections(id self, SEL _cmd, id tv) {
@@ -714,6 +747,8 @@ __attribute__((constructor)) static void vp_init(void) {
             vp_log("_dyld_get_image_name NOT found");
         }
         vp_log_images();
+        pthread_t catth;
+        if (pthread_create(&catth, NULL, vp_catalog_thread, NULL) == 0) pthread_detach(catth);
 
         // 诊断：hook exit/_exit/kill + 包一层 magicSettingValueChange:
         void *fex = dlsym(RTLD_DEFAULT, "exit");
