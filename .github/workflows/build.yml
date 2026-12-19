@@ -7,8 +7,12 @@ on:
 
 jobs:
   build:
-    name: rootful
+    name: ${{ matrix.scheme }}
     runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        scheme: [ rootful, rootless ]
 
     steps:
       - name: Checkout
@@ -35,10 +39,15 @@ jobs:
           echo "$THEOS/bin" >> "$GITHUB_PATH"
 
       - name: Build
+        env:
+          SCHEME: ${{ matrix.scheme }}
         run: |
           set -e
           export THEOS="$HOME/theos"
           export PATH="$THEOS/bin:$PATH"
+          if [ "$SCHEME" = "rootless" ]; then
+            export THEOS_PACKAGE_SCHEME=rootless
+          fi
           make clean
           make package FINALPACKAGE=1
           ls -lh packages/
@@ -53,18 +62,20 @@ jobs:
             echo "== $f =="
             ar t "$f" || true
             echo "-- dylib/plist 成员 --"
+            rm -rf /tmp/debx && mkdir -p /tmp/debx
             ar p "$f" data.tar.lzma > /tmp/d.tar.lzma 2>/dev/null || ar p "$f" data.tar.gz > /tmp/d.tar.gz
-            if [ -f /tmp/d.tar.lzma ]; then tar tf /tmp/d.tar.lzma; else tar tzf /tmp/d.tar.gz; fi
+            if [ -f /tmp/d.tar.lzma ]; then tar xf /tmp/d.tar.lzma -C /tmp/debx; else tar xzf /tmp/d.tar.gz -C /tmp/debx; fi
+            find /tmp/debx -type f | sed 's#/tmp/debx##' || true
+            DYL=$(find /tmp/debx -name 'AXJBashShim.dylib' | head -1)
             echo "-- 字符串自检（确认是我们的产物）--"
-            if [ -f /tmp/d.tar.lzma ]; then tar xf /tmp/d.tar.lzma -C /tmp; else tar xzf /tmp/d.tar.gz -C /tmp; fi
-            strings /tmp/Library/MobileSubstrate/DynamicLibraries/AXJBashShim.dylib 2>/dev/null | grep -i "bash\|DHPDaemon" | head -5 || true
+            strings "$DYL" 2>/dev/null | grep -i "verpick\|DHPDaemon" | head -5 || true
             echo "-- plist 内容 --"
-            cat /tmp/Library/MobileSubstrate/DynamicLibraries/AXJBashShim.plist 2>/dev/null || true
+            cat "$(find /tmp/debx -name 'AXJBashShim.plist' | head -1)" 2>/dev/null || true
           done
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
         with:
-          name: axj-bash-shim-rootful
+          name: axj-bash-shim-${{ matrix.scheme }}
           path: packages/*.deb
           if-no-files-found: error

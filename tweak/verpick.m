@@ -1,0 +1,445 @@
+// verpick.m —— AXJ(YOY) 版本选择页：自写数据源 + 新机在前 + ≥18 伪装钳制到 ≤17
+//
+// 背景（2026-12-19，阶段 1）
+//   - 运行期定论：屏幕顺序 == IFIOSVersionSelector 的 _groups 数组正序；
+//     版本页每行显示 = 分组对象 -nJBJB... 数组[行]（= 选中回调传出的字符串）。
+//     -tableView:didSelectRowAtIndexPath: 单选时把该字符串交给 ivar 0x7b4 的回调块
+//     （block(section, row, value)）；回调里做 [deviceEnv setSystemVersion:value]，
+//     再用 [gYCnMNGZ BnaEM...:value] 查出 build/webkit 等字段写入身份。
+//   - 伪装 systemVersion 的 major ≥ 18 会让 PVZ2 自判异常 exit(0)，实测定论上限 = 17。
+//
+// 本文件做的事（全部运行期，不再改 App 二进制）
+//   1. 接管 IFIOSVersionSelector 的表格数据源/代理：分组按 iOS 大版本降序
+//      （27 → 26 → 18 → 17 → 16 → 15 → 14 → 13；其它 <13 的分组不显示）。
+//   2. 分组标签原样保留（如 IOS 27 / IOS 26 / IOS 18，外观仍是 13~27）。
+//   3. major ≥ 18 的分组：行文本照旧显示（如 27.0.1），但真正传给回调的 value
+//      换成 iOS 17 分组里的原始行串（如 17.7）—— 该串本身是 App 内置版本配置
+//      认得的 key，所以 setSystemVersion: 与 build/webkit 查询都能命中，
+//      实际落盘/生成的 systemVersion 必然是 ≤17 的身份。
+//      major ≤ 17 的分组：value == 显示文本，行为与原版一致。
+//   4. 行文本、分组标签、可用版本串全部在运行期从原版 _groups 读取（不硬编码数据），
+//      原版数据没准备好时回退原实现。
+//
+// 依赖的 ivar 偏移（运行期从 offset 表读，App 7.3.7 / iOS 14.3）：
+//   0x7b4 onSelected 块；0x7b8 当前值（systemVersion，用于勾选）；
+//   0x7bc productDisplayName；0x7c0 是否为多选；0x7cc _groups。
+//   若 offsets 不合法（换了 App 版本）则不安装任何 hook，完全不干预原版。
+//
+// 诊断日志（多路径回退，与 verorder 相同）：
+//   /var/mobile/Documents/axjverpick.log -> /var/mobile/axjverpick.log
+//   -> $HOME/axjverpick.log -> /tmp/axjverpick.log
+
+#import <substrate.h>
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <stdarg.h>
+#import <time.h>
+#import <unistd.h>
+#import <sys/stat.h>
+
+#define VP_LOG_MAX 256 * 1024
+
+#define VP_SLOT_BASE 0x400000u
+#define VP_OFF_BLOCK 0x7b4u
+#define VP_OFF_NAME 0x7b8u
+#define VP_OFF_PROD 0x7bcu
+#define VP_OFF_MULTI 0x7c0u
+#define VP_OFF_GROUPS 0x7ccu
+
+#define VP_SEL_LABEL "bKUzXkYeElqHVKDUDRazsjKaJnIPwNyvQIkwBwlW"
+#define VP_SEL_ROWS "nJBJBszfFUGEzPJBVhxIggoNkYyJNJjYIuRhioHK"
+
+#define VP_CELL_ID "axjverpick.cell"
+
+// ---------------------------------------------------------------- log
+
+static const char *vp_log_path(void) {
+    static char chosen[1024];
+    if (chosen[0] != '\0') return chosen;
+
+    char homep[900];
+    homep[0] = '\0';
+    const char *home = getenv("HOME");
+    if (home != NULL && home[0] != '\0') snprintf(homep, sizeof(homep), "%s/axjverpick.log", home);
+
+    const char *cands[4];
+    cands[0] = "/var/mobile/Documents/axjverpick.log";
+    cands[1] = "/var/mobile/axjverpick.log";
+    cands[2] = (homep[0] != '\0') ? homep : NULL;
+    cands[3] = "/tmp/axjverpick.log";
+
+    for (int i = 0; i < 4; i++) {
+        if (cands[i] == NULL) continue;
+        FILE *f = fopen(cands[i], "a");
+        if (f != NULL) {
+            fclose(f);
+            strncpy(chosen, cands[i], sizeof(chosen) - 1);
+            chosen[sizeof(chosen) - 1] = '\0';
+            return chosen;
+        }
+    }
+    chosen[0] = '\0';
+    return NULL;
+}
+
+static void vp_log(const char *fmt, ...) {
+    const char *path = vp_log_path();
+    if (path == NULL) return;
+
+    struct stat st;
+    if (stat(path, &st) == 0 && st.st_size > VP_LOG_MAX) unlink(path);
+
+    FILE *f = fopen(path, "a");
+    if (f == NULL) return;
+
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    fprintf(f, "[%02d:%02d:%02d] ", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+// ---------------------------------------------------------------- 运行期偏移
+
+static int32_t vp_slot(uint32_t slot) {
+    uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
+    if (base == 0) return -1;
+    return *(int32_t *)(base + VP_SLOT_BASE + slot);
+}
+
+static BOOL vp_offsets_ok(void) {
+    int32_t o[5];
+    o[0] = vp_slot(VP_OFF_BLOCK);
+    o[1] = vp_slot(VP_OFF_NAME);
+    o[2] = vp_slot(VP_OFF_PROD);
+    o[3] = vp_slot(VP_OFF_MULTI);
+    o[4] = vp_slot(VP_OFF_GROUPS);
+    for (int i = 0; i < 5; i++) {
+        if (o[i] < 0x80 || o[i] > 0x3000) return NO;
+        if (i > 0 && o[i] <= o[i - 1]) return NO;
+    }
+    return YES;
+}
+
+static id vp_ivar_obj(id self, uint32_t slot) {
+    int32_t off = vp_slot(slot);
+    if (off <= 0) return nil;
+    void *p = (char *)(__bridge void *)self + off;
+    return (__bridge id)(*(void **)p);
+}
+
+static BOOL vp_ivar_bool(id self, uint32_t slot) {
+    int32_t off = vp_slot(slot);
+    if (off <= 0) return NO;
+    uint8_t *p = (uint8_t *)(__bridge void *)self + off;
+    return (*p != 0);
+}
+
+// ---------------------------------------------------------------- 安全取值
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+
+static id vp_call_obj(id obj, const char *selName) {
+    if (obj == nil) return nil;
+    SEL s = sel_registerName(selName);
+    if (![obj respondsToSelector:s]) return nil;
+    NSMethodSignature *sig = [obj methodSignatureForSelector:s];
+    if (sig == nil) return nil;
+    const char *rt = [sig methodReturnType];
+    if (rt == NULL || rt[0] != '@') return nil;
+    return [obj performSelector:s];
+}
+
+#pragma clang diagnostic pop
+
+static NSString *vp_str_of(id obj, const char *selName) {
+    id v = vp_call_obj(obj, selName);
+    if ([v isKindOfClass:[NSString class]]) return v;
+    return nil;
+}
+
+// 从标签里取第一个连续数字段（"IOS 27" -> 27；"iOS 27.0" -> 27）
+static NSInteger vp_major(NSString *label) {
+    if (label == nil) return -1;
+    const char *s = [label UTF8String];
+    if (s == NULL) return -1;
+    while (*s && (*s < '0' || *s > '9')) s++;
+    if (*s == '\0') return -1;
+    NSInteger n = 0;
+    while (*s >= '0' && *s <= '9') {
+        n = n * 10 + (*s - '0');
+        if (n > 100000) break;
+        s++;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------- 数据结构
+
+@interface VPEntry : NSObject
+@property (nonatomic, strong) id group;
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic, strong) NSArray *rows;       // 显示文本（原版 nJBJB...）
+@property (nonatomic, strong) NSArray *mapRows;    // 钳制后传给回调的行串（仅 clamped 时用）
+@property (nonatomic, assign) NSInteger major;
+@property (nonatomic, assign) BOOL clamped;
+@end
+
+@implementation VPEntry
+@end
+
+// 读取当前 _groups 并转换为显示用条目；不可用返回 nil（调用方回退原实现）
+static NSArray *vp_entries(id vc) {
+    id groupsObj = vp_ivar_obj(vc, VP_OFF_GROUPS);
+    if (![groupsObj isKindOfClass:[NSArray class]]) return nil;
+    NSArray *groups = (NSArray *)groupsObj;
+    if (groups.count == 0) return nil;
+
+    NSMutableArray *list = [NSMutableArray array];
+    for (id g in groups) {
+        if (g == nil) continue;
+        NSString *lab = vp_str_of(g, VP_SEL_LABEL);
+        NSInteger major = vp_major(lab);
+        if (major < 13) continue;                      // 只保留 13 及以上（含未来的更高版本）
+        id rowsObj = vp_call_obj(g, VP_SEL_ROWS);
+        NSArray *rows = [rowsObj isKindOfClass:[NSArray class]] ? (NSArray *)rowsObj : @[];
+
+        VPEntry *e = [[VPEntry alloc] init];
+        e.group = g;
+        e.label = lab ? lab : [NSString stringWithFormat:@"IOS %ld", (long)major];
+        e.major = major;
+        e.rows = rows;
+        [list addObject:e];
+    }
+    if (list.count == 0) return nil;
+
+    // 钳制基准：优先 iOS 17 分组；否则取 ≤17 里 major 最大的非空分组
+    VPEntry *base = nil;
+    for (VPEntry *e in list) {
+        if (e.major == 17 && e.rows.count > 0) { base = e; break; }
+    }
+    if (base == nil) {
+        for (VPEntry *e in list) {
+            if (e.major <= 17 && e.major >= 13 && e.rows.count > 0) {
+                if (base == nil || e.major > base.major) base = e;
+            }
+        }
+    }
+    NSArray *baseRows = base ? base.rows : nil;
+
+    for (VPEntry *e in list) {
+        if (e.major >= 18 && baseRows.count > 0) {
+            e.clamped = YES;
+            e.mapRows = baseRows;
+        } else {
+            e.clamped = NO;
+        }
+    }
+
+    [list sortUsingComparator:^NSComparisonResult(VPEntry *a, VPEntry *b) {
+        if (a.major > b.major) return NSOrderedAscending;   // 大版本在前（27 在最顶）
+        if (a.major < b.major) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    return list;
+}
+
+// 日志：只在分组结构变化时打一次，避免每次 reload 刷屏
+static void vp_log_snapshot(NSArray *list) {
+    static char last[1024];
+    char buf[1024];
+    buf[0] = '\0';
+    for (VPEntry *e in list) {
+        char seg[96];
+        snprintf(seg, sizeof(seg), "%s%s[%lu%s]",
+                 buf[0] ? "," : "",
+                 [e.label UTF8String] ?: "?",
+                 (unsigned long)e.rows.count,
+                 e.clamped ? ">17" : "");
+        strncat(buf, seg, sizeof(buf) - strlen(buf) - 1);
+    }
+    if (strcmp(buf, last) == 0) return;
+    strncpy(last, buf, sizeof(last) - 1);
+    last[sizeof(last) - 1] = '\0';
+    vp_log("sections: %s", buf);
+}
+
+// ---------------------------------------------------------------- hooks
+
+static void (*vp_orig_viewDidLoad)(id, SEL);
+static NSInteger (*vp_orig_numSections)(id, SEL, id);
+static NSInteger (*vp_orig_numRows)(id, SEL, id, NSInteger);
+static id (*vp_orig_title)(id, SEL, id, NSInteger);
+static id (*vp_orig_cell)(id, SEL, id, id);
+static void (*vp_orig_didSelect)(id, SEL, id, id);
+
+static void vp_viewDidLoad(id self, SEL _cmd) {
+    if (vp_orig_viewDidLoad) vp_orig_viewDidLoad(self, _cmd);
+}
+
+static NSInteger vp_numSections(id self, SEL _cmd, id tv) {
+    @try {
+        NSArray *list = vp_entries(self);
+        if (list != nil) {
+            vp_log_snapshot(list);
+            return (NSInteger)list.count;
+        }
+    } @catch (NSException *e) {
+        vp_log("exception(numSections): %s", [[e description] UTF8String] ?: "?");
+    }
+    if (vp_orig_numSections) return vp_orig_numSections(self, _cmd, tv);
+    return 0;
+}
+
+static NSInteger vp_numRows(id self, SEL _cmd, id tv, NSInteger section) {
+    @try {
+        NSArray *list = vp_entries(self);
+        if (list != nil && section >= 0 && section < (NSInteger)list.count) {
+            VPEntry *e = list[(NSUInteger)section];
+            return (NSInteger)e.rows.count;
+        }
+    } @catch (NSException *e) {
+        vp_log("exception(numRows): %s", [[e description] UTF8String] ?: "?");
+    }
+    if (vp_orig_numRows) return vp_orig_numRows(self, _cmd, tv, section);
+    return 0;
+}
+
+static id vp_title(id self, SEL _cmd, id tv, NSInteger section) {
+    @try {
+        NSArray *list = vp_entries(self);
+        if (list != nil && section >= 0 && section < (NSInteger)list.count) {
+            VPEntry *e = list[(NSUInteger)section];
+            return e.label;
+        }
+    } @catch (NSException *e) {
+        vp_log("exception(title): %s", [[e description] UTF8String] ?: "?");
+    }
+    if (vp_orig_title) return vp_orig_title(self, _cmd, tv, section);
+    return nil;
+}
+
+static id vp_cell(id self, SEL _cmd, id tvObj, id indexPathObj) {
+    @try {
+        NSArray *list = vp_entries(self);
+        if (list != nil && [tvObj isKindOfClass:[UITableView class]] && [indexPathObj isKindOfClass:[NSIndexPath class]]) {
+            UITableView *tv = (UITableView *)tvObj;
+            NSIndexPath *ip = (NSIndexPath *)indexPathObj;
+            NSInteger section = [ip section];
+            NSInteger row = [ip row];
+            if (section >= 0 && section < (NSInteger)list.count) {
+                VPEntry *e = list[(NSUInteger)section];
+                if (row >= 0 && row < (NSInteger)e.rows.count) {
+                    id dispObj = e.rows[(NSUInteger)row];
+                    NSString *disp = [dispObj isKindOfClass:[NSString class]] ? (NSString *)dispObj : [dispObj description];
+
+                    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:@VP_CELL_ID];
+                    if (cell == nil) {
+                        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                      reuseIdentifier:@VP_CELL_ID];
+                    }
+                    cell.textLabel.text = disp;
+                    NSString *cur = vp_ivar_obj(self, VP_OFF_NAME);
+                    BOOL checked = ([cur isKindOfClass:[NSString class]] && disp != nil && [disp isEqualToString:cur]);
+                    cell.accessoryType = checked ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+                    return cell;
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        vp_log("exception(cell): %s", [[e description] UTF8String] ?: "?");
+    }
+    if (vp_orig_cell) return vp_orig_cell(self, _cmd, tvObj, indexPathObj);
+    return nil;
+}
+
+static void vp_didSelect(id self, SEL _cmd, id tvObj, id indexPathObj) {
+    @try {
+        // 多选模式走原实现（版本页是单选，这里只是保险）
+        if (vp_ivar_bool(self, VP_OFF_MULTI)) {
+            if (vp_orig_didSelect) vp_orig_didSelect(self, _cmd, tvObj, indexPathObj);
+            return;
+        }
+        NSArray *list = vp_entries(self);
+        if (list != nil && [tvObj isKindOfClass:[UITableView class]] && [indexPathObj isKindOfClass:[NSIndexPath class]]) {
+            UITableView *tv = (UITableView *)tvObj;
+            NSIndexPath *ip = (NSIndexPath *)indexPathObj;
+            NSInteger section = [ip section];
+            NSInteger row = [ip row];
+            if (section >= 0 && section < (NSInteger)list.count) {
+                VPEntry *e = list[(NSUInteger)section];
+                if (row >= 0 && row < (NSInteger)e.rows.count) {
+                    id dispObj = e.rows[(NSUInteger)row];
+                    NSString *disp = [dispObj isKindOfClass:[NSString class]] ? (NSString *)dispObj : [dispObj description];
+                    id value = disp;
+                    if (e.clamped && e.mapRows.count > 0) {
+                        value = e.mapRows[(NSUInteger)row % e.mapRows.count];
+                    }
+                    vp_log("select label=%s row=%ld display=%s -> value=%s (clamped=%d)",
+                           [e.label UTF8String] ?: "?", (long)row,
+                           [disp UTF8String] ?: "?", [[value description] UTF8String] ?: "?",
+                           e.clamped ? 1 : 0);
+
+                    id blk = vp_ivar_obj(self, VP_OFF_BLOCK);
+                    if (blk != nil) {
+                        void (^cb)(NSInteger, NSInteger, id) = (__bridge void (^)(NSInteger, NSInteger, id))blk;
+                        cb(section, row, value);
+                    }
+                    [tv reloadData];
+                    id nav = [(id)self navigationController];
+                    [nav popViewControllerAnimated:YES];
+                    return;
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        vp_log("exception(didSelect): %s", [[e description] UTF8String] ?: "?");
+    }
+    if (vp_orig_didSelect) vp_orig_didSelect(self, _cmd, tvObj, indexPathObj);
+}
+
+__attribute__((constructor)) static void vp_init(void) {
+    @autoreleasepool {
+        Class c = objc_getClass("IFIOSVersionSelector");
+        if (c == NULL) return;   // 不是 YOY 进程（如 DHPDaemon）
+        if (!vp_offsets_ok()) {
+            vp_log("offsets invalid (block=%d name=%d groups=%d) -> skip",
+                   (int)vp_slot(VP_OFF_BLOCK), (int)vp_slot(VP_OFF_NAME), (int)vp_slot(VP_OFF_GROUPS));
+            return;
+        }
+
+        Method m;
+        m = class_getInstanceMethod(c, sel_registerName("viewDidLoad"));
+        if (m) { vp_orig_viewDidLoad = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_viewDidLoad); }
+
+        m = class_getInstanceMethod(c, sel_registerName("numberOfSectionsInTableView:"));
+        if (m) { vp_orig_numSections = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_numSections); }
+
+        m = class_getInstanceMethod(c, sel_registerName("tableView:numberOfRowsInSection:"));
+        if (m) { vp_orig_numRows = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_numRows); }
+
+        m = class_getInstanceMethod(c, sel_registerName("tableView:titleForHeaderInSection:"));
+        if (m) { vp_orig_title = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_title); }
+
+        m = class_getInstanceMethod(c, sel_registerName("tableView:cellForRowAtIndexPath:"));
+        if (m) { vp_orig_cell = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_cell); }
+
+        m = class_getInstanceMethod(c, sel_registerName("tableView:didSelectRowAtIndexPath:"));
+        if (m) { vp_orig_didSelect = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_didSelect); }
+
+        vp_log("verpick installed (group off=%d block off=%d name off=%d)",
+               (int)vp_slot(VP_OFF_GROUPS), (int)vp_slot(VP_OFF_BLOCK), (int)vp_slot(VP_OFF_NAME));
+    }
+}
