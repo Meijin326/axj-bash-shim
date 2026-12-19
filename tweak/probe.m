@@ -15,6 +15,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 #import <Foundation/Foundation.h>
+#import <substrate.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <signal.h>
@@ -223,11 +224,61 @@ static void __attribute__((unused)) probe_install(void) {
 }
 #endif
 
+
+static uintptr_t probe_yoy_base(void) {
+    static uintptr_t cached = 0;
+    if (cached != 0) return cached;
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm == NULL) continue;
+        size_t l = strlen(nm);
+        if (l >= 4 && strcmp(nm + l - 4, "/YOY") == 0) {
+            cached = (uintptr_t)_dyld_get_image_header(i);
+            return cached;
+        }
+    }
+    return 0;
+}
+
+static void probe_hex(const char *tag, uintptr_t ptr, size_t n) {
+    if (ptr == 0 || n == 0) { probe_log("   %s ptr=%p n=0", tag, (void*)ptr); return; }
+    uint8_t buf[48];
+    size_t k = n < sizeof(buf) ? n : sizeof(buf);
+    if (!probe_rd(ptr, buf, k)) { probe_log("   %s ptr=%p n=%zu unreadable", tag, (void*)ptr, n); return; }
+    char line[256]; int pos = 0;
+    pos += snprintf(line + pos, sizeof(line) - pos, "   %s n=%zu ", tag, n);
+    for (size_t i = 0; i < k && pos < (int)sizeof(line) - 4; i++)
+        pos += snprintf(line + pos, sizeof(line) - pos, "%02x", buf[i]);
+    probe_log("%s", line);
+}
+
+static long (*g_orig_yoy_dec)(uintptr_t in, long len, uintptr_t key, uintptr_t iv, uintptr_t out);
+static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr_t iv, uintptr_t out) {
+    probe_log("DEC pid=%d in=%p len=%ld key=%p iv=%p out=%p", getpid(), (void*)in, len, (void*)key, (void*)iv, (void*)out);
+    probe_log("   retaddr=%p", __builtin_return_address(0));
+    probe_hex("in ", in, (size_t)(len > 0 ? (len < 48 ? len : 48) : 0));
+    probe_hex("key", key, 32);
+    probe_hex("iv ", iv, 16);
+    long r = g_orig_yoy_dec(in, len, key, iv, out);
+    probe_log("DEC ret=%ld", r);
+    return r;
+}
+
+static void probe_hook_yoy_dec(void) {
+    uintptr_t b = probe_yoy_base();
+    probe_log("P yoy base=%p", (void*)b);
+    if (b == 0) return;
+    MSHookFunction((void *)(b + 0x68b18), (void *)probe_yoy_dec_replace, (void **)&g_orig_yoy_dec);
+    probe_log("P hooked yoy+0x68b18 -> %p", (void*)g_orig_yoy_dec);
+}
+
 __attribute__((constructor)) static void probe_init(void) {
     probe_log("=== PROBE LOADED pid=%d uid=%d ===", getpid(), getuid());
 #if !defined(__arm64e__)
     probe_install();
 #endif
+    probe_hook_yoy_dec();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
