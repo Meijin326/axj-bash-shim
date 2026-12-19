@@ -498,7 +498,7 @@ static unsigned int vp_dyld_image_count(void) {
     uintptr_t base = axj_main_base();
     if (base != 0 && ra >= base && ra < base + 0x600000) {
         static int logged = 0;
-        if (logged < 3) { logged++; vp_log("dyld_image_count bypass yoy+%lx -> 0", (unsigned long)(ra - base)); }
+        if (logged < 12) { logged++; vp_log("dyld_image_count bypass yoy+%lx -> 0", (unsigned long)(ra - base)); }
         return 0;
     }
     return vp_orig_dyld_image_count ? vp_orig_dyld_image_count() : 0;
@@ -530,6 +530,35 @@ static void vp_log_images(void) {
         const char *nm = _dyld_get_image_name(i);
         if (nm != NULL) vp_log("  img[%u] %s", i, nm);
     }
+}
+
+// 诊断：点开关后进程无声消失（无 SIG 日志、无 .ips），怀疑是 App 主动 exit/kill。
+static void (*vp_orig_exit)(int);
+static void vp_exit(int code) {
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    uintptr_t base = axj_main_base();
+    vp_log("EXIT called code=%d yoy+%lx", code, (base && ra >= base && ra < base + 0x600000) ? (unsigned long)(ra - base) : 0UL);
+    if (vp_orig_exit) vp_orig_exit(code);
+}
+static void (*vp_orig__exit)(int);
+static void vp__exit(int code) {
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    uintptr_t base = axj_main_base();
+    vp_log("_EXIT called code=%d yoy+%lx", code, (base && ra >= base && ra < base + 0x600000) ? (unsigned long)(ra - base) : 0UL);
+    if (vp_orig__exit) vp_orig__exit(code);
+}
+static int (*vp_orig_kill)(int, int);
+static int vp_kill(int pid, int sig) {
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    uintptr_t base = axj_main_base();
+    vp_log("KILL called pid=%d sig=%d yoy+%lx", pid, sig, (base && ra >= base && ra < base + 0x600000) ? (unsigned long)(ra - base) : 0UL);
+    return vp_orig_kill ? vp_orig_kill(pid, sig) : -1;
+}
+static void (*vp_orig_msvc)(id, SEL, id);
+static void vp_msvc(id self, SEL _cmd, id sender) {
+    vp_log("msvc enter sender=%p cls=%s", sender, sender ? object_getClassName(sender) : "-");
+    if (vp_orig_msvc) vp_orig_msvc(self, _cmd, sender);
+    vp_log("msvc exit");
 }
 
 // ---------------------------------------------------------------- 版本列表接口接管
@@ -630,6 +659,23 @@ __attribute__((constructor)) static void vp_init(void) {
             vp_log("_dyld_get_image_name NOT found");
         }
         vp_log_images();
+
+        // 诊断：hook exit/_exit/kill + 包一层 magicSettingValueChange:
+        void *fex = dlsym(RTLD_DEFAULT, "exit");
+        if (fex) { MSHookFunction(fex, (void *)vp_exit, (void **)&vp_orig_exit); vp_log("exit hooked"); }
+        void *fex2 = dlsym(RTLD_DEFAULT, "_exit");
+        if (fex2) { MSHookFunction(fex2, (void *)vp__exit, (void **)&vp_orig__exit); vp_log("_exit hooked"); }
+        void *fkl = dlsym(RTLD_DEFAULT, "kill");
+        if (fkl) { MSHookFunction(fkl, (void *)vp_kill, (void **)&vp_orig_kill); vp_log("kill hooked"); }
+        Class mc = objc_getClass("IFMagicMainVC");
+        if (mc != NULL) {
+            Method mm = class_getInstanceMethod(mc, sel_registerName("magicSettingValueChange:"));
+            if (mm) {
+                vp_orig_msvc = (void *)method_getImplementation(mm);
+                method_setImplementation(mm, (IMP)vp_msvc);
+                vp_log("msvc hooked at %p", vp_orig_msvc);
+            }
+        }
 
         // 版本列表接口接管（先校验首指令 sub sp,sp,#0x80 = 0xd10203ff，版本不符不动）
         uintptr_t base = axj_main_base();
