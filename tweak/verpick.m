@@ -54,6 +54,12 @@
 
 #define VP_SEL_LABEL "bKUzXkYeElqHVKDUDRazsjKaJnIPwNyvQIkwBwlW"
 #define VP_SEL_ROWS "nJBJBszfFUGEzPJBVhxIggoNkYyJNJjYIuRhioHK"
+#define VP_SEL_KEY "TheojRJwVaYVRPhRvLprwmNQJsVDUlZRTPzBPjNv"
+#define VP_SEL_ARR_UW "nNXQFrkBJriShsBjDKeRaYvXPUKftfBzhRTbrMor"
+#define VP_SEL_ARR_US "BPHEOHxYOHwpiaWBxjxqOKVzusOiPyPRAQizNyHQ"
+#define VP_SEL_ARR_UV "IPaElWwKDsgirmXpCsJxQWvzFYBcKsOdIfESwyBV"
+#define VP_SEL_ARR_VC "JiYHnRwtqhbmbIHTNTglxvUmZvVFVxPyPvSmTulp"
+#define VP_SEL_ARR_UM "ovQjgbfvndXARTdhTFPiNeSmsGsVjJHLsUGWkaKv"
 
 #define VP_CELL_ID "axjverpick.cell"
 
@@ -355,9 +361,58 @@ static void vp_log_raw_groups(id vc) {
     vp_log("%s", buf);
 }
 
+// 一次性 dump 原版分组对象内部结构：label/key/rows + 5 条并行数组的实际值，
+// 用于确定如何合成 iOS 14..27 分组（BnaEM...: 会按版本串在这些数组里取 build/webkit 等）。
+static void vp_dump_groups(id vc) {
+    static int done = 0;
+    if (done) return;
+    id groupsObj = vp_ivar_obj(vc, VP_OFF_GROUPS);
+    if (![groupsObj isKindOfClass:[NSArray class]]) return;
+    NSArray *groups = (NSArray *)groupsObj;
+    if (groups.count == 0) return;
+    done = 1;
+
+    const char *arrSels[5] = { VP_SEL_ARR_UW, VP_SEL_ARR_US, VP_SEL_ARR_UV, VP_SEL_ARR_VC, VP_SEL_ARR_UM };
+    int gidx = 0;
+    for (id g in groups) {
+        vp_log("DUMP group[%d] class=%s", gidx, object_getClassName(g) ?: "?");
+        vp_log("  label=%s key=%s", [vp_str_of(g, VP_SEL_LABEL) UTF8String] ?: "(nil)",
+               [vp_str_of(g, VP_SEL_KEY) UTF8String] ?: "(nil)");
+        id rowsObj = vp_call_obj(g, VP_SEL_ROWS);
+        NSArray *rows = [rowsObj isKindOfClass:[NSArray class]] ? (NSArray *)rowsObj : nil;
+        int gn = 0;
+        for (int a = 0; a < 5; a++) {
+            id ar = vp_call_obj(g, arrSels[a]);
+            NSArray *arr = [ar isKindOfClass:[NSArray class]] ? (NSArray *)ar : nil;
+            vp_log("  arr[%d] class=%s n=%lu", a, ar ? object_getClassName(ar) : "nil",
+                   (unsigned long)(arr ? arr.count : 0));
+            if (arr) gn = (int)arr.count;
+        }
+        long nr = (long)rows.count;
+        vp_log("  rows n=%ld", nr);
+        // 只把前 2 组完整打出来（后 6 组行数多，看结构即可）
+        long lim = (gidx < 2) ? nr : (nr > 0 ? 1 : 0);
+        for (long i = 0; i < lim; i++) {
+            char line[1400];
+            int p = snprintf(line, sizeof(line), "  row[%ld] o=%s r=%s", i,
+                             [rows[i] isKindOfClass:[NSString class]] ? [[rows[i] description] UTF8String] : object_getClassName(rows[i]),
+                             [[rows[i] description] UTF8String] ?: "?");
+            for (int a = 0; a < 5; a++) {
+                id ar = vp_call_obj(g, arrSels[a]);
+                NSArray *arr = [ar isKindOfClass:[NSArray class]] ? (NSArray *)ar : nil;
+                NSString *v = (arr && i < (long)arr.count) ? [arr[i] description] : nil;
+                p += snprintf(line + p, sizeof(line) - p, " |%d=%s", a, v ? [v UTF8String] : "-");
+            }
+            vp_log("%s", line);
+        }
+        gidx++;
+    }
+}
+
 static NSInteger vp_numSections(id self, SEL _cmd, id tv) {
     @try {
         vp_log_raw_groups(self);
+        vp_dump_groups(self);
         NSArray *list = vp_entries(self);
         if (list != nil) {
             vp_log_snapshot(list);
