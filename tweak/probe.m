@@ -298,6 +298,8 @@ static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr
     long r = g_orig_yoy_dec(in, len, key, iv, out);
     probe_log("DEC ret=%ld", r);
     if (r > 0 && out != 0) {
+        probe_rec("/var/mobile/axjdec_full_%d.bin", 'P', 0, (const void *)out, (size_t)r);
+        probe_log("DEC PLAIN full=%ld -> /var/mobile/axjdec_full_%d.bin", r, getpid());
         probe_hex("plain", out, (size_t)(r < 160 ? r : 160));
         char pb[200];
         long pn = r < (long)sizeof(pb) - 1 ? r : (long)sizeof(pb) - 1;
