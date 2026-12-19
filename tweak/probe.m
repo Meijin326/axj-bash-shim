@@ -281,7 +281,7 @@ static id (*g_orig_yoy_b64)(id);
 static id probe_yoy_b64_replace(id str) {
     NSUInteger l = 0;
     const char *cls = object_getClassName(str);
-    NSString *s = (__bridge NSString *)str;
+    NSString *s = (NSString *)str;
     if ([str isKindOfClass:[NSString class]]) l = [s length];
     probe_log("B64IN cls=%s len=%lu", cls ? cls : "?", (unsigned long)l);
     if (l > 0 && l < 2000 && [str isKindOfClass:[NSString class]]) {
