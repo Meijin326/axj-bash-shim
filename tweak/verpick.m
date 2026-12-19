@@ -278,6 +278,51 @@ static const char *kV27[] = {"27.0.1","27.0"};
 
 static id (*vp_orig_catalog)(id, SEL);
 
+// 版本串 -> build（14..18 用 patch_dylib5.py 的真实表；17 组也在此列）
+static const char *vp_build_for_version(NSString *v) {
+    if (v == nil) return NULL;
+    const char *vs = [v UTF8String];
+    if (vs == NULL) return NULL;
+    struct { const char *const *v; const char *const *b; size_t n; } T[4] = {
+        { kV14, kB14, sizeof(kV14)/sizeof(kV14[0]) },
+        { kV15, kB15, sizeof(kV15)/sizeof(kV15[0]) },
+        { kV16, kB16, sizeof(kV16)/sizeof(kV16[0]) },
+        { kV17, kB17, sizeof(kV17)/sizeof(kV17[0]) },
+    };
+    for (int k = 0; k < 4; k++) {
+        for (size_t i = 0; i < T[k].n; i++) {
+            if (strcmp(vs, T[k].v[i]) == 0) return T[k].b[i];
+        }
+    }
+    return NULL;
+}
+
+static id (*vp_orig_bnaem)(id, SEL, id);
+static id vp_bnaem_hook(id self, SEL _cmd, id arg) {
+    @try {
+        if ([arg isKindOfClass:[NSString class]]) {
+            NSString *v = (NSString *)arg;
+            const char *bd = vp_build_for_version(v);
+            if (bd != NULL) {
+                vp_log("BnaEM synth ver=%s build=%s", [v UTF8String] ?: "?", bd);
+                // 用 App 认识的 13.2.3 让原方法构造对象，再改写 5 个字段
+                id obj = vp_orig_bnaem ? vp_orig_bnaem(self, _cmd, @"13.2.3") : nil;
+                if (obj != nil) {
+                    vp_set_obj(obj, "setUW:", @"605.1.15");
+                    vp_set_obj(obj, "setUS:", @"604.1");
+                    vp_set_obj(obj, "setUV:", v);
+                    vp_set_obj(obj, "setVC:", [NSString stringWithUTF8String:bd]);
+                    vp_set_obj(obj, "setUM:", @"15E148");
+                }
+                return obj;
+            }
+        }
+    } @catch (NSException *e) {
+        vp_log("BnaEM hook exception: %s", [[e description] UTF8String] ?: "?");
+    }
+    return vp_orig_bnaem ? vp_orig_bnaem(self, _cmd, arg) : nil;
+}
+
 static Class vp_ver_class(void) {
     return objc_getClass("gYCnMNGZtUPLhkOEwpMnppksRbNZTpyhdfbtDSCl");
 }
@@ -496,19 +541,6 @@ static void vp_log_snapshot(NSArray *list) {
 
 // ---------------------------------------------------------------- hooks
 
-static id vp_catalog_hook(id self, SEL _cmd) {
-    @try {
-        if (s_vp_cat == nil && vp_orig_catalog != NULL) {
-            id orig = vp_orig_catalog(self, _cmd);
-            vp_build_catalog([orig isKindOfClass:[NSArray class]] ? (NSArray *)orig : nil);
-        }
-        if (s_vp_cat != nil) return s_vp_cat;
-    } @catch (NSException *e) {
-        vp_log("catalog hook exception: %s", [[e description] UTF8String] ?: "?");
-    }
-    return vp_orig_catalog ? vp_orig_catalog(self, _cmd) : nil;
-}
-
 static void (*vp_orig_viewDidLoad)(id, SEL);
 static NSInteger (*vp_orig_numSections)(id, SEL, id);
 static NSInteger (*vp_orig_numRows)(id, SEL, id, NSInteger);
@@ -591,35 +623,6 @@ static void vp_dump_groups(id vc) {
     done = 1;
     vp_log("DUMP _groups n=%lu", (unsigned long)groups.count);
     vp_dump_group_list(groups, "DUMP", 2);
-}
-
-// 直接调用 +[gYCnMNGZ ZbRBQUYRL]（BnaEM...: 查表用的目录）并 dump，不依赖 UI
-static void vp_dump_catalog(void) {
-    static int done = 0;
-    if (done) return;
-    done = 1;
-    Class c = objc_getClass("gYCnMNGZtUPLhkOEwpMnppksRbNZTpyhdfbtDSCl");
-    if (c == NULL) { vp_log("catalog: class missing"); return; }
-    SEL sel = NSSelectorFromString(@"ZbRBQUYRLqrpbPnJWXpbeTYnqKJReATFKjQBUiMM");
-    if (![c respondsToSelector:sel]) { vp_log("catalog: selector missing"); return; }
-    @try {
-        id arr = ((id (*)(id, SEL))objc_msgSend)((id)c, sel);
-        vp_log("catalog arr=%p class=%s", arr, arr ? object_getClassName(arr) : "nil");
-        if ([arr isKindOfClass:[NSArray class]]) {
-            NSArray *a = (NSArray *)arr;
-            vp_log("catalog n=%lu", (unsigned long)a.count);
-            vp_dump_group_list(a, "CAT", 1);
-        }
-    } @catch (NSException *e) {
-        vp_log("catalog exception: %s", [[e description] UTF8String] ?: "?");
-    }
-}
-
-static void * __attribute__((unused)) vp_catalog_thread(void *arg) {
-    (void)arg;
-    sleep(6);
-    vp_dump_catalog();
-    return NULL;
 }
 
 static NSInteger vp_numSections(id self, SEL _cmd, id tv) {
@@ -907,18 +910,22 @@ __attribute__((constructor)) static void vp_init(void) {
         m = class_getInstanceMethod(c, sel_registerName("tableView:didSelectRowAtIndexPath:"));
         if (m) { vp_orig_didSelect = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_didSelect); }
 
-        // 目录劫持：+[gYCnMNGZ ZbRBQUYRL] 返回合成目录（13 原版 + 14..17）
+        // 版本查表：+[gYCnMNGZ ZbRBQUYRL] 保持原样，只记住原实现给 vp_entries 取模板；
+        // 单独 hook +[gYCnMNGZ BnaEM...:] 接管查表结果（合成 14..17 的 build/字段）。
         {
             Class vc = objc_getClass("gYCnMNGZtUPLhkOEwpMnppksRbNZTpyhdfbtDSCl");
             if (vc != NULL) {
                 SEL cs = NSSelectorFromString(@"ZbRBQUYRLqrpbPnJWXpbeTYnqKJReATFKjQBUiMM");
                 Method cm = class_getClassMethod(vc, cs);
-                if (cm != NULL) {
-                    vp_orig_catalog = (void *)method_getImplementation(cm);
-                    method_setImplementation(cm, (IMP)vp_catalog_hook);
-                    vp_log("catalog hooked at %p", vp_orig_catalog);
+                if (cm != NULL) vp_orig_catalog = (void *)method_getImplementation(cm);
+                SEL bs = NSSelectorFromString(@"BnaEMtnQwOfGHRDIokWKJapStxzGdPECgfcTgggs:");
+                Method bm = class_getClassMethod(vc, bs);
+                if (bm != NULL) {
+                    vp_orig_bnaem = (void *)method_getImplementation(bm);
+                    method_setImplementation(bm, (IMP)vp_bnaem_hook);
+                    vp_log("BnaEM hooked at %p (catalog orig=%p)", vp_orig_bnaem, vp_orig_catalog);
                 } else {
-                    vp_log("catalog class method NOT found");
+                    vp_log("BnaEM class method NOT found");
                 }
             }
         }
