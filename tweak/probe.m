@@ -11,6 +11,9 @@
 //      其它未知崩溃：记录后还原默认处理并重新 raise，保留系统 .ips。
 //   日志写到 /var/mobile/axjprobe.log（失败退 /tmp/axjprobe.log）。
 
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
@@ -18,6 +21,7 @@
 #import <ucontext.h>
 #import <sys/ucontext.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #import <mach-o/dyld.h>
 #import <pthread.h>
 #import <stdarg.h>
