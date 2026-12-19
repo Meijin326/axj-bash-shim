@@ -406,12 +406,15 @@ static void probe_bt(const char *tag) {
     void *bt[24];
     int n = backtrace(bt, 24);
     uintptr_t b = probe_yoy_base();
-    char line[512]; int pos = 0;
+    uintptr_t ab = probe_aclient_base();
+    char line[640]; int pos = 0;
     pos += snprintf(line + pos, sizeof(line) - pos, "BT %s n=%d", tag, n);
-    for (int i = 0; i < n && pos < (int)sizeof(line) - 24; i++) {
+    for (int i = 0; i < n && pos < (int)sizeof(line) - 32; i++) {
         uintptr_t a = (uintptr_t)bt[i];
         if (b != 0 && a >= b && a < b + 0x1000000)
             pos += snprintf(line + pos, sizeof(line) - pos, " y+%lx", (unsigned long)(a - b));
+        else if (ab != 0 && a >= ab && a < ab + 0x100000)
+            pos += snprintf(line + pos, sizeof(line) - pos, " a+%lx", (unsigned long)(a - ab));
         else
             pos += snprintf(line + pos, sizeof(line) - pos, " %p", (void *)a);
     }
@@ -458,16 +461,29 @@ static size_t probe_cccrypt_replace(int op, int alg, int options, const void *ke
     return r;
 }
 
+static void (*g_orig_abort)(void);
+static void probe_abort_replace(void) {
+    probe_log("ABORT pid=%d", getpid());
+    probe_bt("abort");
+    if (g_orig_abort) g_orig_abort();
+    _exit(134);
+}
+
 static void probe_hook_net(void) {
     void *p;
-    p = dlsym(RTLD_DEFAULT, "CCCrypt");
-    if (p) { MSHookFunction(p, (void *)probe_cccrypt_replace, (void **)&g_orig_cccrypt); probe_log("P hooked CCCrypt"); }
-    p = dlsym(RTLD_DEFAULT, "connect");
-    if (p) { MSHookFunction(p, (void *)probe_connect_replace, (void **)&g_orig_connect); probe_log("P hooked connect"); }
-    p = dlsym(RTLD_DEFAULT, "send");
-    if (p) { MSHookFunction(p, (void *)probe_send_replace, (void **)&g_orig_send); probe_log("P hooked send"); }
-    p = dlsym(RTLD_DEFAULT, "recv");
-    if (p) { MSHookFunction(p, (void *)probe_recv_replace, (void **)&g_orig_recv); probe_log("P hooked recv"); }
+    /* 1.4.3: 网络/CCCrypt 钩子会让 ACLIENT 反篡改检测更易崩溃，默认关闭 */
+    if (0) {
+        p = dlsym(RTLD_DEFAULT, "CCCrypt");
+        if (p) { MSHookFunction(p, (void *)probe_cccrypt_replace, (void **)&g_orig_cccrypt); probe_log("P hooked CCCrypt"); }
+        p = dlsym(RTLD_DEFAULT, "connect");
+        if (p) { MSHookFunction(p, (void *)probe_connect_replace, (void **)&g_orig_connect); probe_log("P hooked connect"); }
+        p = dlsym(RTLD_DEFAULT, "send");
+        if (p) { MSHookFunction(p, (void *)probe_send_replace, (void **)&g_orig_send); probe_log("P hooked send"); }
+        p = dlsym(RTLD_DEFAULT, "recv");
+        if (p) { MSHookFunction(p, (void *)probe_recv_replace, (void **)&g_orig_recv); probe_log("P hooked recv"); }
+    }
+    p = dlsym(RTLD_DEFAULT, "abort");
+    if (p) { MSHookFunction(p, (void *)probe_abort_replace, (void **)&g_orig_abort); probe_log("P hooked abort"); }
 }
 
 __attribute__((constructor)) static void probe_init(void) {
@@ -477,12 +493,4 @@ __attribute__((constructor)) static void probe_init(void) {
 #endif
     probe_hook_yoy_dec();
     probe_hook_net();
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t th;
-    if (pthread_create(&th, &attr, probe_thread, NULL) != 0) {
-        probe_log("P pthread_create failed");
-    }
-    pthread_attr_destroy(&attr);
 }
