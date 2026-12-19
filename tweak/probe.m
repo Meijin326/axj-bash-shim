@@ -1,0 +1,236 @@
+// probe.m —— 临时诊断探针（YOY 启动崩溃排查用，验证完即移除）
+//
+// 目的：
+//   1) 轮询 ACLIENT.dylib 的若干私有全局（0x6ff98 / 0x6ffa0 / 0x6ffa8 / 0x6ffac / 0x702e0），
+//      记录它们的值何时变化；这些值决定了崩溃点 0x1a2b4 里 x8 的地址。
+//   2) 安装 SIGBUS/SIGSEGV/SIGABRT 处理器：在 0x1a2b4 (str w9,[x8]) 触发时打印完整寄存器
+//      与栈帧，并按 /var/mobile/axjprobe.mode 的内容决定行为：
+//         skip（默认）：跳过这条写指令继续执行
+//         redirect    ：把 x8 改指向探针自己的可写 scratch，让 str 成功
+//         exit        ：记录后直接退出
+//      其它未知崩溃：记录后还原默认处理并重新 raise，保留系统 .ips。
+//   日志写到 /var/mobile/axjprobe.log（失败退 /tmp/axjprobe.log）。
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <dlfcn.h>
+#import <signal.h>
+#import <ucontext.h>
+#import <sys/ucontext.h>
+#import <mach/mach.h>
+#import <mach-o/dyld.h>
+#import <pthread.h>
+#import <stdarg.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <unistd.h>
+
+#define PROBE_LOG_A "/var/mobile/axjprobe.log"
+#define PROBE_LOG_B "/tmp/axjprobe.log"
+
+static uint8_t g_probe_scratch[64] __attribute__((aligned(16)));
+
+static const char *probe_log_path(void) {
+    static char chosen[256];
+    if (chosen[0] != '\0') return chosen;
+    const char *cands[2] = {PROBE_LOG_A, PROBE_LOG_B};
+    for (int i = 0; i < 2; i++) {
+        FILE *f = fopen(cands[i], "a");
+        if (f != NULL) {
+            fclose(f);
+            strncpy(chosen, cands[i], sizeof(chosen) - 1);
+            return chosen;
+        }
+    }
+    chosen[0] = '\0';
+    return NULL;
+}
+
+static void probe_log(const char *fmt, ...) {
+    const char *p = probe_log_path();
+    if (p == NULL) return;
+    FILE *f = fopen(p, "a");
+    if (f == NULL) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+static uintptr_t probe_aclient_base(void) {
+    static uintptr_t cached = 0;
+    if (cached != 0) return cached;
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm == NULL) continue;
+        if (strstr(nm, "ACLIENT.dylib") != NULL) {
+            cached = (uintptr_t)_dyld_get_image_header(i);
+            return cached;
+        }
+    }
+    return 0;
+}
+
+static int probe_rd(uintptr_t addr, void *out, size_t n) {
+    if (addr < 0x1000) return 0;
+    mach_vm_size_t got = 0;
+    kern_return_t kr = mach_vm_read_overwrite(mach_task_self(), addr, n,
+                                              (mach_vm_address_t)out, &got);
+    return (kr == KERN_SUCCESS && got == n);
+}
+
+static uint64_t probe_rd64(uintptr_t a) {
+    uint64_t v = 0;
+    probe_rd(a, &v, 8);
+    return v;
+}
+
+static uint32_t probe_rd32(uintptr_t a) {
+    uint32_t v = 0;
+    probe_rd(a, &v, 4);
+    return v;
+}
+
+static void *probe_thread(void *arg) {
+    (void)arg;
+    uint64_t p98 = ~0ULL, pa0 = ~0ULL, p2e0 = ~0ULL;
+    uint32_t pac = ~0U;
+    uint8_t pa8 = 0xFF;
+    for (int i = 0; i < 1500; i++) {   // ~30s
+        usleep(20000);
+        uintptr_t b = probe_aclient_base();
+        if (b == 0) continue;
+        uint64_t v98 = probe_rd64(b + 0x6ff98);
+        uint64_t va0 = probe_rd64(b + 0x6ffa0);
+        uint64_t v2e0 = probe_rd64(b + 0x702e0);
+        uint32_t vac = probe_rd32(b + 0x6ffac);
+        uint8_t va8 = 0;
+        probe_rd(b + 0x6ffa8, &va8, 1);
+        if (v98 != p98 || va0 != pa0 || vac != pac || v2e0 != p2e0 || va8 != pa8) {
+            probe_log("P pid=%d 6ff98=%llx 6ffa0=%llx 6ffa8=%u 6ffac=%x 702e0=%llx",
+                      getpid(), (unsigned long long)v98, (unsigned long long)va0,
+                      (unsigned)va8, (unsigned)vac, (unsigned long long)v2e0);
+            p98 = v98; pa0 = va0; pac = vac; p2e0 = v2e0; pa8 = va8;
+            if (v98 != 0) {
+                uint64_t q = 0;
+                if (probe_rd(v98, &q, 8)) {
+                    probe_log("   *6ff98=%llx (+0x858=%llx)",
+                              (unsigned long long)q,
+                              (unsigned long long)(v98 + 0x858));
+                }
+            }
+            if (v2e0 != 0) {
+                uint64_t q = 0, q2 = 0;
+                if (probe_rd(v2e0, &q, 8)) probe_log("   *702e0=%llx", (unsigned long long)q);
+                if (probe_rd(v2e0 + 4, &q2, 8)) probe_log("   *702e0+4=%llx", (unsigned long long)q2);
+            }
+        }
+    }
+    probe_log("P thread done pid=%d", getpid());
+    return NULL;
+}
+
+#if !defined(__arm64e__)
+static void probe_dump_fp(uint64_t fp) {
+    for (int k = 0; k < 16 && fp != 0; k++) {
+        uint64_t prev = 0, lr = 0;
+        if (!probe_rd(fp, &prev, 8)) break;
+        if (!probe_rd(fp + 8, &lr, 8)) break;
+        probe_log("   fp[%d] lr=%llx", k, (unsigned long long)lr);
+        if (prev <= fp || prev > 0x800000000000ULL) break;
+        fp = prev;
+    }
+}
+
+static void probe_sig(int sig, siginfo_t *info, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    if (uc == NULL || uc->uc_mcontext == NULL) {
+        probe_log("SIG %d no mcontext pid=%d", sig, getpid());
+        return;
+    }
+    struct __darwin_mcontext64 *mc = uc->uc_mcontext;
+    uint64_t *x = (uint64_t *)&mc->__ss;
+    uint64_t pc = x[32];
+    uintptr_t b = probe_aclient_base();
+    probe_log("SIG %d pid=%d addr=%p pc=%llx base=%llx off=%llx",
+              sig, getpid(), info ? info->si_addr : NULL,
+              (unsigned long long)pc, (unsigned long long)b,
+              (unsigned long long)(b ? (pc - b) : 0));
+    probe_log("   x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x6=%llx x7=%llx",
+              (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
+              (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5],
+              (unsigned long long)x[6], (unsigned long long)x[7]);
+    probe_log("   x8=%llx x9=%llx x19=%llx x20=%llx x21=%llx x22=%llx x23=%llx x24=%llx",
+              (unsigned long long)x[8], (unsigned long long)x[9], (unsigned long long)x[19],
+              (unsigned long long)x[20], (unsigned long long)x[21], (unsigned long long)x[22],
+              (unsigned long long)x[23], (unsigned long long)x[24]);
+    probe_log("   x25=%llx x26=%llx x27=%llx x28=%llx fp=%llx lr=%llx sp=%llx",
+              (unsigned long long)x[25], (unsigned long long)x[26], (unsigned long long)x[27],
+              (unsigned long long)x[28], (unsigned long long)x[29], (unsigned long long)x[30],
+              (unsigned long long)x[31]);
+    probe_dump_fp(x[29]);
+
+    if (b != 0 && pc == b + 0x1a2b4) {
+        probe_log("   HIT 1a2b4  [x24]=%llx [x19+0x70]=%llx [x19+0x7c]=%x",
+                  (unsigned long long)probe_rd64(x[24]),
+                  (unsigned long long)probe_rd64(x[19] + 0x70),
+                  probe_rd32(x[19] + 0x7c));
+        char mode[32];
+        mode[0] = '\0';
+        FILE *mf = fopen("/var/mobile/axjprobe.mode", "r");
+        if (mf != NULL) {
+            if (fgets(mode, sizeof(mode), mf) == NULL) mode[0] = '\0';
+            fclose(mf);
+        }
+        if (strstr(mode, "redirect") != NULL) {
+            x[8] = (uint64_t)(uintptr_t)g_probe_scratch;
+            probe_log("   -> redirect x8=%p", g_probe_scratch);
+            return;
+        }
+        if (strstr(mode, "exit") != NULL) {
+            probe_log("   -> exit(77)");
+            _exit(77);
+        }
+        x[32] = pc + 4;
+        probe_log("   -> skip pc+4 -> %llx", (unsigned long long)x[32]);
+        return;
+    }
+
+    // 其它崩溃：先还原默认处理再重新 raise，保留系统 .ips
+    probe_log("   -> default re-raise");
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void probe_install(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = probe_sig;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    int r1 = sigaction(SIGBUS, &sa, NULL);
+    int r2 = sigaction(SIGSEGV, &sa, NULL);
+    int r3 = sigaction(SIGABRT, &sa, NULL);
+    int r4 = sigaction(SIGILL, &sa, NULL);
+    probe_log("P install sigaction bus=%d segv=%d abrt=%d ill=%d", r1, r2, r3, r4);
+}
+#endif
+
+__attribute__((constructor)) static void probe_init(void) {
+    probe_log("=== PROBE LOADED pid=%d uid=%d ===", getpid(), getuid());
+#if !defined(__arm64e__)
+    probe_install();
+#endif
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    if (pthread_create(&th, &attr, probe_thread, NULL) != 0) {
+        probe_log("P pthread_create failed");
+    }
+    pthread_attr_destroy(&attr);
+}
