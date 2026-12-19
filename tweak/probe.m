@@ -284,9 +284,15 @@ static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr
        注意容量：调用方按密文 len 在栈上分 roundup16(len) 字节缓冲区，并在 out[r] 补 NUL
        （yoy+0xcfb88 附近），所以 r 必须 <= len-1，否则踩栈溢出。
        完整 fake 放不下时依次回退 fake.short(57B) / fake.tiny(14B)。 */
+    // App 有时用 in=0/len=0 调 DEC（探测/初始化路径），原 DEC 会 abort。
+    // 直接返回 0：调用方 cmp w0,#1; b.lt 走返回 nil 的安全分支，不崩。
+    if (in == 0 || len <= 0) {
+        probe_log("DEC EMPTY in=%p len=%ld -> 0", (void *)in, len);
+        return 0;
+    }
     if (out != 0) {
         uint8_t fb[2048];
-        long cap = (len > 0) ? (len - 1) : 0;
+        long cap = len - 1;
         const char *cand[3] = { "/var/mobile/axjprobe.fake", "/var/mobile/axjprobe.fake.short", "/var/mobile/axjprobe.fake.tiny" };
         for (int ci = 0; ci < 3; ci++) {
             int fd = open(cand[ci], O_RDONLY);
