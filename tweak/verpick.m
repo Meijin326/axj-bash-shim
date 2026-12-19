@@ -615,7 +615,7 @@ static void vp_dump_catalog(void) {
     }
 }
 
-static void *vp_catalog_thread(void *arg) {
+static void * __attribute__((unused)) vp_catalog_thread(void *arg) {
     (void)arg;
     sleep(6);
     vp_dump_catalog();
