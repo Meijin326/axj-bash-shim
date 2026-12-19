@@ -155,9 +155,14 @@ static BOOL vp_offsets_ok(void) {
     o[2] = vp_slot(VP_OFF_PROD);
     o[3] = vp_slot(VP_OFF_MULTI);
     o[4] = vp_slot(VP_OFF_GROUPS);
+    // 偏移表里 block/name 的顺序并不固定（实测 iPhone12,5: 0x28/0x18；
+    // iPad6,3 15.2: 0x3b0/0x3a0），不能要求递增，只校验范围、对齐与互不相同。
     for (int i = 0; i < 5; i++) {
         if (o[i] < 0x80 || o[i] > 0x3000) return NO;
-        if (i > 0 && o[i] <= o[i - 1]) return NO;
+        if ((o[i] & 3) != 0) return NO;
+        for (int j = 0; j < i; j++) {
+            if (o[i] == o[j]) return NO;
+        }
     }
     return YES;
 }
@@ -449,8 +454,9 @@ __attribute__((constructor)) static void vp_init(void) {
         Class c = objc_getClass("IFIOSVersionSelector");
         if (c == NULL) return;   // 不是 YOY 进程（如 DHPDaemon）
         if (!vp_offsets_ok()) {
-            vp_log("offsets invalid (block=%d name=%d groups=%d) -> skip",
-                   (int)vp_slot(VP_OFF_BLOCK), (int)vp_slot(VP_OFF_NAME), (int)vp_slot(VP_OFF_GROUPS));
+            vp_log("offsets invalid (block=%d name=%d prod=%d multi=%d groups=%d) -> skip",
+                   (int)vp_slot(VP_OFF_BLOCK), (int)vp_slot(VP_OFF_NAME), (int)vp_slot(VP_OFF_PROD),
+                   (int)vp_slot(VP_OFF_MULTI), (int)vp_slot(VP_OFF_GROUPS));
             return;
         }
 

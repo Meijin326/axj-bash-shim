@@ -277,15 +277,15 @@ static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr
     /* 实验开关：/var/mobile/axjprobe.fake 存在时，
        不调用原函数，改把文件内容当作"解密结果"写回 out（用于绕过在线校验继续走流程） */
     if (out != 0) {
-        uint8_t fb[300];
+        uint8_t fb[2048];
         int fd = open("/var/mobile/axjprobe.fake", O_RDONLY);
         if (fd >= 0) {
             long n = read(fd, fb, sizeof(fb) - 1);
             close(fd);
-            if (n > 0 && ((len > 0 && n < len) || (len == 0 && n <= 15))) {
+            if (n > 0) {
                 memcpy((void *)out, fb, (size_t)n);
                 ((uint8_t *)out)[n] = 0;
-                probe_log("DEC FAKE len=%ld -> %ld [%.*s]", len, n, (int)(n > 120 ? 120 : n), (char *)fb);
+                probe_log("DEC FAKE len=%ld -> %ld [%.*s]", len, n, (int)(n > 160 ? 160 : n), (char *)fb);
                 return n;
             }
         }

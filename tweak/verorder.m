@@ -232,6 +232,7 @@ static NSInteger (*vo_orig_numSections)(id, SEL, id);
 static void (*vo_orig_viewWillAppear)(id, SEL, BOOL);
 
 static void vo_viewDidLoad(id self, SEL _cmd) {
+    vo_log("hook viewDidLoad on %s", object_getClassName(self) ?: "?");
     vo_orig_viewDidLoad(self, _cmd);
 }
 
@@ -239,6 +240,7 @@ static void vo_viewDidLoad(id self, SEL _cmd) {
 // 无论 _groups 是 viewDidLoad 同步建好、还是异步才填上，都能被覆盖到。
 static void vo_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     @try {
+        vo_log("hook viewWillAppear");
         vo_maybe_reverse(self);
     } @catch (NSException *e) {
         vo_log("exception(willAppear): %s", [[e description] UTF8String]);
