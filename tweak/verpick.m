@@ -394,8 +394,12 @@ static void vp_didSelect(id self, SEL _cmd, id tvObj, id indexPathObj) {
 
                     id blk = vp_ivar_obj(self, VP_OFF_BLOCK);
                     if (blk != nil) {
-                        void (^cb)(NSInteger, NSInteger, id) = (__bridge void (^)(NSInteger, NSInteger, id))blk;
-                        cb(section, row, value);
+                        // block 布局: isa(0x0) flags(0x8) reserved(0xc) invoke(0x10)
+                        void *raw = (__bridge void *)blk;
+                        void *invoke = *(void **)((char *)raw + 0x10);
+                        if (invoke != NULL) {
+                            ((void (*)(void *, NSInteger, NSInteger, id))invoke)(raw, section, row, value);
+                        }
                     }
                     [tv reloadData];
                     id nav = [(id)self navigationController];
