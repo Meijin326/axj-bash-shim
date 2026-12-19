@@ -457,6 +457,54 @@ static void vp_didSelect(id self, SEL _cmd, id tvObj, id indexPathObj) {
     if (vp_orig_didSelect) vp_orig_didSelect(self, _cmd, tvObj, indexPathObj);
 }
 
+// ---------------------------------------------------------------- 版本列表接口接管
+//
+// viewDidLoad 会调用 YOY+0x928e8(type=2, block)，向服务器请求版本列表（cmd "dpicq"），
+// 服务器返回 {"s":0,"h":..,"oids":"逗号分隔版本码","sids":"逗号分隔分组码"}，
+// 0x928e8 再把 (oids, sids) 两个 NSString 交给 block；block 负责拆分并填充 _groups。
+// iPad 上账号未激活，接口拿不到数据 → _groups 永远为空（16:10 实测 headers 无内容）。
+// 这里直接接管 0x928e8：不联网，把从正常设备（11 Pro Max）抓到的真实 oids/sids
+// 变成 NSString 交给原 block，让原版建组逻辑照常跑，后续 verpick/verorder 才能工作。
+#define VP_OFF_VERFETCH 0x928e8u
+
+static const char *kVPVerOids =
+    "1325,1323,1321,1319,1317,1315,1313,1311,1309,1307,1305,1303,1301,1300,"
+    "1231,1229,1227,1225,1223,1221,1219,1217,1215,1213,1211,1209,1207,1205,1203,1201,1200,"
+    "1129,1127,1125,1123,1121,1119,1117,1115,1113,1111,1109,1107,1105,1103,1101,1100,"
+    "1021,1019,1017,1015,1013,1011,1009,1007,1005,1003,1001,1000,"
+    "921,919,917,915,913,911,909,907,905,903,901,900,"
+    "819,817,815,813,811,809,807,805,803,801,800,"
+    "717,715,713,711,709,707,705,703,701,700,"
+    "617,615,613,611,609,607,605,603,601,600";
+static const char *kVPVerSids =
+    "1005,1003,921,1001,1000,919,911,917,915,913,909,907,"
+    "1105,1103,1101,1019,1100,1021,1017,1015,1011,1009,1007,1013,"
+    "1129,1127,1121,1119,1125,1123,1117,1115,1113,1109,1111,1107";
+
+static void (*vp_orig_verfetch)(int, void *);
+
+static void vp_verfetch(int type, void *block) {
+    if (block == NULL) {
+        if (vp_orig_verfetch) vp_orig_verfetch(type, block);
+        return;
+    }
+    void *invoke = *(void **)((char *)block + 0x10);
+    NSString *oids = [NSString stringWithUTF8String:kVPVerOids];
+    NSString *sids = [NSString stringWithUTF8String:kVPVerSids];
+    vp_log("verfetch hook type=%d block=%p invoke=%p oids=%lu sids=%lu",
+           type, block, invoke,
+           (unsigned long)oids.length, (unsigned long)sids.length);
+    if (invoke == NULL) return;
+    @try {
+        void (*fn)(void *, __unsafe_unretained id, __unsafe_unretained id) =
+            (void (*)(void *, __unsafe_unretained id, __unsafe_unretained id))invoke;
+        fn(block, oids, sids);
+        vp_log("verfetch block returned");
+    } @catch (NSException *e) {
+        vp_log("exception(verfetch): %s", [[e description] UTF8String] ?: "?");
+    }
+}
+
 __attribute__((constructor)) static void vp_init(void) {
     @autoreleasepool {
         Class c = objc_getClass("IFIOSVersionSelector");
@@ -486,6 +534,16 @@ __attribute__((constructor)) static void vp_init(void) {
 
         m = class_getInstanceMethod(c, sel_registerName("tableView:didSelectRowAtIndexPath:"));
         if (m) { vp_orig_didSelect = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_didSelect); }
+
+        // 版本列表接口接管（先校验首指令 sub sp,sp,#0x80 = 0xd10203ff，版本不符不动）
+        uintptr_t base = axj_main_base();
+        uint32_t firstInsn = (base != 0) ? *(uint32_t *)(base + VP_OFF_VERFETCH) : 0;
+        if (firstInsn == 0xd10203ffu) {
+            MSHookFunction((void *)(base + VP_OFF_VERFETCH), (void *)vp_verfetch, (void **)&vp_orig_verfetch);
+            vp_log("verfetch hooked at %p (first=%08x)", (void *)(base + VP_OFF_VERFETCH), firstInsn);
+        } else {
+            vp_log("verfetch NOT hooked: first=%08x base=%p", firstInsn, (void *)base);
+        }
 
         vp_log("verpick installed (group off=%d block off=%d name off=%d) hooks: vd=%d ns=%d nr=%d tt=%d cc=%d ds=%d",
                (int)vp_slot(VP_OFF_GROUPS), (int)vp_slot(VP_OFF_BLOCK), (int)vp_slot(VP_OFF_NAME),
