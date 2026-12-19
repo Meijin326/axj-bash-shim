@@ -19,6 +19,7 @@
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
+#import <sys/un.h>
 #import <errno.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
@@ -257,9 +258,14 @@ static void probe_hex(const char *tag, uintptr_t ptr, size_t n) {
     probe_log("%s", line);
 }
 
+static void probe_rec(const char *pathfmt, char type, int fd, const void *buf, size_t n);
+
 static long (*g_orig_yoy_dec)(uintptr_t in, long len, uintptr_t key, uintptr_t iv, uintptr_t out);
 static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr_t iv, uintptr_t out) {
     probe_log("DEC pid=%d in=%p len=%ld key=%p iv=%p out=%p", getpid(), (void*)in, len, (void*)key, (void*)iv, (void*)out);
+    if (in != 0 && len > 0) probe_rec("/var/mobile/axjdec_%d.bin", 'I', 0, (const void *)in, (size_t)len);
+    if (key != 0) probe_rec("/var/mobile/axjdec_%d.bin", 'K', 0, (const void *)key, 32);
+    if (iv != 0) probe_rec("/var/mobile/axjdec_%d.bin", 'V', 0, (const void *)iv, 16);
     probe_log("   retaddr=%p", __builtin_return_address(0));
     probe_hex("in ", in, (size_t)(len > 0 ? (len < 48 ? len : 48) : 0));
     probe_hex("key", key, 32);
@@ -278,10 +284,27 @@ static void probe_hook_yoy_dec(void) {
 }
 
 
+
+static void probe_rec(const char *pathfmt, char type, int fd, const void *buf, size_t n) {
+    char path[160];
+    snprintf(path, sizeof(path), pathfmt, getpid());
+    FILE *f = fopen(path, "ab");
+    if (f == NULL) return;
+    uint8_t hdr[9];
+    hdr[0] = (uint8_t)type;
+    memcpy(hdr + 1, &fd, 4);
+    uint32_t ln = (uint32_t)n;
+    memcpy(hdr + 5, &ln, 4);
+    fwrite(hdr, 1, 9, f);
+    if (buf != NULL && n > 0) fwrite(buf, 1, n, f);
+    fclose(f);
+}
+
 static int (*g_orig_connect)(int, const struct sockaddr *, socklen_t);
 static int probe_connect_replace(int fd, const struct sockaddr *sa, socklen_t len) {
     char ip[80] = "?";
     int port = 0;
+    int fam = sa ? (int)sa->sa_family : -1;
     if (sa != NULL) {
         if (sa->sa_family == AF_INET) {
             const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
@@ -291,11 +314,14 @@ static int probe_connect_replace(int fd, const struct sockaddr *sa, socklen_t le
             const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
             inet_ntop(AF_INET6, &s6->sin6_addr, ip, sizeof(ip));
             port = ntohs(s6->sin6_port);
+        } else if (sa->sa_family == AF_UNIX) {
+            const struct sockaddr_un *su = (const struct sockaddr_un *)sa;
+            snprintf(ip, sizeof(ip), "unix:%.*s", (int)sizeof(su->sun_path), su->sun_path);
         }
     }
     int r = g_orig_connect(fd, sa, len);
     int er = errno;
-    probe_log("NET connect fd=%d %s:%d -> %d errno=%d", fd, ip, port, r, er);
+    probe_log("NET connect fd=%d fam=%d %s:%d -> %d errno=%d", fd, fam, ip, port, r, er);
     return r;
 }
 
@@ -313,6 +339,7 @@ static void probe_buf_hex(const char *tag, const void *buf, long n) {
 
 static ssize_t (*g_orig_send)(int, const void *, size_t, int);
 static ssize_t probe_send_replace(int fd, const void *buf, size_t len, int flags) {
+    probe_rec("/var/mobile/axjnet_%d.bin", 'S', fd, buf, len);
     if (g_net_logs++ < 120) {
         probe_log("NET send fd=%d len=%zu", fd, len);
         probe_buf_hex("   out", buf, (long)len);
@@ -325,6 +352,7 @@ static ssize_t probe_send_replace(int fd, const void *buf, size_t len, int flags
 static ssize_t (*g_orig_recv)(int, void *, size_t, int);
 static ssize_t probe_recv_replace(int fd, void *buf, size_t len, int flags) {
     ssize_t r = g_orig_recv(fd, buf, len, flags);
+    if (r > 0) probe_rec("/var/mobile/axjnet_%d.bin", 'R', fd, buf, (size_t)r);
     if (g_net_logs++ < 120) {
         probe_log("NET recv fd=%d len=%zu -> %ld errno=%d", fd, len, (long)r, errno);
         if (r > 0) probe_buf_hex("   in ", buf, (long)r);
