@@ -40,6 +40,7 @@
 #import <stdarg.h>
 #import <time.h>
 #import <unistd.h>
+#import <dlfcn.h>
 #import <sys/stat.h>
 
 #define VP_LOG_MAX 256 * 1024
@@ -332,8 +333,31 @@ static void vp_viewDidLoad(id self, SEL _cmd) {
     if (vp_orig_viewDidLoad) vp_orig_viewDidLoad(self, _cmd);
 }
 
+// 原始 _groups 概览（所有分组，不过滤），只在变化时打日志
+static void vp_log_raw_groups(id vc) {
+    id groupsObj = vp_ivar_obj(vc, VP_OFF_GROUPS);
+    if (![groupsObj isKindOfClass:[NSArray class]]) return;
+    NSArray *groups = (NSArray *)groupsObj;
+    char buf[1024];
+    int pos = snprintf(buf, sizeof(buf), "raw groups n=%lu:", (unsigned long)groups.count);
+    for (id g in groups) {
+        if (pos >= (int)sizeof(buf) - 96) break;
+        NSString *lab = vp_str_of(g, VP_SEL_LABEL);
+        id rowsObj = vp_call_obj(g, VP_SEL_ROWS);
+        NSUInteger rc = [rowsObj isKindOfClass:[NSArray class]] ? [(NSArray *)rowsObj count] : 0;
+        pos += snprintf(buf + pos, sizeof(buf) - pos, " {%s:%lu}",
+                        lab ? ([lab UTF8String] ?: "?") : "nil", (unsigned long)rc);
+    }
+    static char last[1024];
+    if (strcmp(buf, last) == 0) return;
+    strncpy(last, buf, sizeof(last) - 1);
+    last[sizeof(last) - 1] = '\0';
+    vp_log("%s", buf);
+}
+
 static NSInteger vp_numSections(id self, SEL _cmd, id tv) {
     @try {
+        vp_log_raw_groups(self);
         NSArray *list = vp_entries(self);
         if (list != nil) {
             vp_log_snapshot(list);
@@ -457,6 +481,38 @@ static void vp_didSelect(id self, SEL _cmd, id tvObj, id indexPathObj) {
     if (vp_orig_didSelect) vp_orig_didSelect(self, _cmd, tvObj, indexPathObj);
 }
 
+// ---------------------------------------------------------------- 反篡改扫描绕过
+//
+// 实测（2026-12-19，iPad）：点「随机参数」开关会崩在 -[IFMagicMainVC magicSettingValueChange:]
+// +0x8e8（yoy+0xc16dc，读 0x28 的空指针）。原因是该函数末尾做了越狱/调试检测：
+// 遍历 dyld 镜像，排除主程序和 bundlePath 后，只要镜像路径含
+//   "/Applications/"、"libcycript.dylib"、"/Library/MobileSubstrate/DynamicLibraries"
+// 就跳进一个故意解引用空指针的陷阱块。iPad 是 Dopamine rootless，
+// YOY.app 路径是 .../procursus/Applications/YOY.app/（还带 ACLIENT.dylib），
+// 必然命中 "/Applications/" → 必崩。
+// 对来自 YOY 主程序的 dyld_image_count 返回 0（循环直接结束），其它调用原样返回。
+static unsigned int (*vp_orig_dyld_image_count)(void);
+
+static unsigned int vp_dyld_image_count(void) {
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    uintptr_t base = axj_main_base();
+    if (base != 0 && ra >= base && ra < base + 0x600000) {
+        static int logged = 0;
+        if (logged < 3) { logged++; vp_log("dyld_image_count bypass yoy+%lx -> 0", (unsigned long)(ra - base)); }
+        return 0;
+    }
+    return vp_orig_dyld_image_count ? vp_orig_dyld_image_count() : 0;
+}
+
+static void vp_log_images(void) {
+    uint32_t n = _dyld_image_count();
+    vp_log("dyld images n=%u", n);
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm != NULL) vp_log("  img[%u] %s", i, nm);
+    }
+}
+
 // ---------------------------------------------------------------- 版本列表接口接管
 //
 // viewDidLoad 会调用 YOY+0x928e8(type=2, block)，向服务器请求版本列表（cmd "dpicq"），
@@ -534,6 +590,16 @@ __attribute__((constructor)) static void vp_init(void) {
 
         m = class_getInstanceMethod(c, sel_registerName("tableView:didSelectRowAtIndexPath:"));
         if (m) { vp_orig_didSelect = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_didSelect); }
+
+        // 反篡改扫描绕过：dyld_image_count 对 YOY 调用返回 0
+        void *dic = dlsym(RTLD_DEFAULT, "dyld_image_count");
+        if (dic != NULL) {
+            MSHookFunction(dic, (void *)vp_dyld_image_count, (void **)&vp_orig_dyld_image_count);
+            vp_log("dyld_image_count hooked at %p", dic);
+        } else {
+            vp_log("dyld_image_count NOT found");
+        }
+        vp_log_images();
 
         // 版本列表接口接管（先校验首指令 sub sp,sp,#0x80 = 0xd10203ff，版本不符不动）
         uintptr_t base = axj_main_base();
