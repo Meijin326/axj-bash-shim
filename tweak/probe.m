@@ -108,7 +108,7 @@ static uint32_t probe_rd32(uintptr_t a) {
     return v;
 }
 
-static void *probe_thread(void *arg) {
+static void __attribute__((unused)) *probe_thread(void *arg) {
     (void)arg;
     uint64_t p98 = ~0ULL, pa0 = ~0ULL, p2e0 = ~0ULL;
     uint32_t pac = ~0U;
