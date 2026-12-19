@@ -280,19 +280,28 @@ static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr
     probe_hex("key", key, 32);
     probe_hex("iv ", iv, 16);
     /* 实验开关：/var/mobile/axjprobe.fake 存在时，
-       不调用原函数，改把文件内容当作"解密结果"写回 out（用于绕过在线校验继续走流程） */
+       不调用原函数，改把文件内容当作"解密结果"写回 out（用于绕过在线校验继续走流程）。
+       注意容量：调用方按密文 len 在栈上分 roundup16(len) 字节缓冲区，并在 out[r] 补 NUL
+       （yoy+0xcfb88 附近），所以 r 必须 <= len-1，否则踩栈溢出。
+       完整 fake 放不下时依次回退 fake.short(57B) / fake.tiny(14B)。 */
     if (out != 0) {
         uint8_t fb[2048];
-        int fd = open("/var/mobile/axjprobe.fake", O_RDONLY);
-        if (fd >= 0) {
+        long cap = (len > 0) ? (len - 1) : 0;
+        const char *cand[3] = { "/var/mobile/axjprobe.fake", "/var/mobile/axjprobe.fake.short", "/var/mobile/axjprobe.fake.tiny" };
+        for (int ci = 0; ci < 3; ci++) {
+            int fd = open(cand[ci], O_RDONLY);
+            if (fd < 0) continue;
             long n = read(fd, fb, sizeof(fb) - 1);
             close(fd);
-            if (n > 0) {
-                memcpy((void *)out, fb, (size_t)n);
-                ((uint8_t *)out)[n] = 0;
-                probe_log("DEC FAKE len=%ld -> %ld [%.*s]", len, n, (int)(n > 160 ? 160 : n), (char *)fb);
-                return n;
+            if (n <= 0) continue;
+            if (n > cap) {
+                probe_log("DEC FAKE_SKIP %s n=%ld cap=%ld", cand[ci], n, cap);
+                continue;
             }
+            memcpy((void *)out, fb, (size_t)n);
+            ((uint8_t *)out)[n] = 0;
+            probe_log("DEC FAKE(%s) len=%ld cap=%ld -> %ld [%.*s]", cand[ci], len, cap, n, (int)(n > 100 ? 100 : n), (char *)fb);
+            return n;
         }
     }
     long r = g_orig_yoy_dec(in, len, key, iv, out);
