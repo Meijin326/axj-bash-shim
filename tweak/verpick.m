@@ -504,6 +504,25 @@ static unsigned int vp_dyld_image_count(void) {
     return vp_orig_dyld_image_count ? vp_orig_dyld_image_count() : 0;
 }
 
+static const char *(*vp_orig_dyld_get_image_name)(unsigned int);
+
+static const char *vp_dyld_get_image_name(unsigned int idx) {
+    const char *nm = vp_orig_dyld_get_image_name ? vp_orig_dyld_get_image_name(idx) : NULL;
+    if (nm == NULL) return nm;
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    uintptr_t base = axj_main_base();
+    if (base != 0 && ra >= base && ra < base + 0x600000) {
+        if (strstr(nm, "/Applications/") != NULL ||
+            strstr(nm, "libcycript.dylib") != NULL ||
+            strstr(nm, "/Library/MobileSubstrate/DynamicLibraries") != NULL) {
+            static int logged = 0;
+            if (logged < 5) { logged++; vp_log("image masked idx=%u %s", idx, nm); }
+            return "/usr/lib/system/libdyld.dylib";
+        }
+    }
+    return nm;
+}
+
 static void vp_log_images(void) {
     uint32_t n = _dyld_image_count();
     vp_log("dyld images n=%u", n);
@@ -592,12 +611,23 @@ __attribute__((constructor)) static void vp_init(void) {
         if (m) { vp_orig_didSelect = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_didSelect); }
 
         // 反篡改扫描绕过：dyld_image_count 对 YOY 调用返回 0
-        void *dic = dlsym(RTLD_DEFAULT, "dyld_image_count");
+        // 注意：C 头文件里声明的名字是 _dyld_image_count（带前导下划线），
+        // dlsym 必须用 "_dyld_image_count"；1.5.4 首次误用 "dyld_image_count" 没找到。
+        void *dic = dlsym(RTLD_DEFAULT, "_dyld_image_count");
+        if (dic == NULL) dic = dlsym(RTLD_DEFAULT, "dyld_image_count");
         if (dic != NULL) {
             MSHookFunction(dic, (void *)vp_dyld_image_count, (void **)&vp_orig_dyld_image_count);
-            vp_log("dyld_image_count hooked at %p", dic);
+            vp_log("_dyld_image_count hooked at %p", dic);
         } else {
-            vp_log("dyld_image_count NOT found");
+            vp_log("_dyld_image_count NOT found");
+        }
+        // 兜底：若还有别处直接用 _dyld_get_image_name 遍历，把敏感路径改名成主程序路径
+        void *din = dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
+        if (din != NULL) {
+            MSHookFunction(din, (void *)vp_dyld_get_image_name, (void **)&vp_orig_dyld_get_image_name);
+            vp_log("_dyld_get_image_name hooked at %p", din);
+        } else {
+            vp_log("_dyld_get_image_name NOT found");
         }
         vp_log_images();
 
