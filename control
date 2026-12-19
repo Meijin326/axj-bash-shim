@@ -1,6 +1,6 @@
 Package: com.meijin.axjbashshim
 Name: AXJ Bash Shim
-Version: 1.3.5
+Version: 1.3.6
 Architecture: iphoneos-arm
 Description: [1] 让 AXJ(YOY) 用 bash 执行需要花括号展开的命令；[2] 自写版本选择页数据源：分组新机在前(27..13)；
  [3] 伪装身份钳制：选 IOS 27/26/18 分组时实际生效的 systemVersion 自动落到 <=17 的合法版本，

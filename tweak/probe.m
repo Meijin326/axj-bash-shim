@@ -15,6 +15,7 @@
 #define _XOPEN_SOURCE 700
 #endif
 #import <Foundation/Foundation.h>
+#import <objc/runtime.h>
 #import <substrate.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
@@ -275,12 +276,43 @@ static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr
     return r;
 }
 
+
+static id (*g_orig_yoy_b64)(id);
+static id probe_yoy_b64_replace(id str) {
+    NSUInteger l = 0;
+    const char *cls = object_getClassName(str);
+    NSString *s = (__bridge NSString *)str;
+    if ([str isKindOfClass:[NSString class]]) l = [s length];
+    probe_log("B64IN cls=%s len=%lu", cls ? cls : "?", (unsigned long)l);
+    if (l > 0 && l < 2000 && [str isKindOfClass:[NSString class]]) {
+        const char *u = [s UTF8String];
+        if (u != NULL) {
+            size_t ul = strlen(u);
+            char head[81]; size_t hk = ul < 80 ? ul : 80;
+            memcpy(head, u, hk); head[hk] = 0;
+            const char *tail = ul > 32 ? u + ul - 32 : u;
+            probe_log("B64IN utf8len=%zu head=%.80s tail=%s", ul, head, tail);
+        }
+    }
+    id r = g_orig_yoy_b64(str);
+    NSUInteger rl = 0;
+    if (r != nil && [r isKindOfClass:[NSData class]]) rl = [(NSData *)r length];
+    probe_log("B64OUT r=%p len=%lu", r, (unsigned long)rl);
+    if (r == nil && l > 0 && [str isKindOfClass:[NSString class]]) {
+        NSData *t = [[NSData alloc] initWithBase64EncodedString:s options:1];
+        probe_log("B64 SELFTEST opt1 len=%lu", (unsigned long)(t ? [t length] : 0));
+    }
+    return r;
+}
+
 static void probe_hook_yoy_dec(void) {
     uintptr_t b = probe_yoy_base();
     probe_log("P yoy base=%p", (void*)b);
     if (b == 0) return;
     MSHookFunction((void *)(b + 0x68b18), (void *)probe_yoy_dec_replace, (void **)&g_orig_yoy_dec);
     probe_log("P hooked yoy+0x68b18 -> %p", (void*)g_orig_yoy_dec);
+    MSHookFunction((void *)(b + 0x945b4), (void *)probe_yoy_b64_replace, (void **)&g_orig_yoy_b64);
+    probe_log("P hooked yoy+0x945b4 -> %p", (void*)g_orig_yoy_b64);
 }
 
 
