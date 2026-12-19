@@ -16,6 +16,10 @@
 #endif
 #import <Foundation/Foundation.h>
 #import <substrate.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <errno.h>
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
 #import <signal.h>
@@ -273,12 +277,78 @@ static void probe_hook_yoy_dec(void) {
     probe_log("P hooked yoy+0x68b18 -> %p", (void*)g_orig_yoy_dec);
 }
 
+
+static int (*g_orig_connect)(int, const struct sockaddr *, socklen_t);
+static int probe_connect_replace(int fd, const struct sockaddr *sa, socklen_t len) {
+    char ip[80] = "?";
+    int port = 0;
+    if (sa != NULL) {
+        if (sa->sa_family == AF_INET) {
+            const struct sockaddr_in *s4 = (const struct sockaddr_in *)sa;
+            inet_ntop(AF_INET, &s4->sin_addr, ip, sizeof(ip));
+            port = ntohs(s4->sin_port);
+        } else if (sa->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)sa;
+            inet_ntop(AF_INET6, &s6->sin6_addr, ip, sizeof(ip));
+            port = ntohs(s6->sin6_port);
+        }
+    }
+    int r = g_orig_connect(fd, sa, len);
+    int er = errno;
+    probe_log("NET connect fd=%d %s:%d -> %d errno=%d", fd, ip, port, r, er);
+    return r;
+}
+
+static int g_net_logs = 0;
+static void probe_buf_hex(const char *tag, const void *buf, long n) {
+    if (g_net_logs > 120) return;
+    const uint8_t *b = (const uint8_t *)buf;
+    char line[256]; int pos = 0;
+    pos += snprintf(line + pos, sizeof(line) - pos, "%s n=%ld ", tag, n);
+    long k = n < 32 ? n : 32;
+    for (long i = 0; i < k && pos < (int)sizeof(line) - 4; i++)
+        pos += snprintf(line + pos, sizeof(line) - pos, "%02x", b[i]);
+    probe_log("%s", line);
+}
+
+static ssize_t (*g_orig_send)(int, const void *, size_t, int);
+static ssize_t probe_send_replace(int fd, const void *buf, size_t len, int flags) {
+    if (g_net_logs++ < 120) {
+        probe_log("NET send fd=%d len=%zu", fd, len);
+        probe_buf_hex("   out", buf, (long)len);
+    }
+    ssize_t r = g_orig_send(fd, buf, len, flags);
+    if (g_net_logs < 120) probe_log("NET send ret=%ld errno=%d", (long)r, errno);
+    return r;
+}
+
+static ssize_t (*g_orig_recv)(int, void *, size_t, int);
+static ssize_t probe_recv_replace(int fd, void *buf, size_t len, int flags) {
+    ssize_t r = g_orig_recv(fd, buf, len, flags);
+    if (g_net_logs++ < 120) {
+        probe_log("NET recv fd=%d len=%zu -> %ld errno=%d", fd, len, (long)r, errno);
+        if (r > 0) probe_buf_hex("   in ", buf, (long)r);
+    }
+    return r;
+}
+
+static void probe_hook_net(void) {
+    void *p;
+    p = dlsym(RTLD_DEFAULT, "connect");
+    if (p) { MSHookFunction(p, (void *)probe_connect_replace, (void **)&g_orig_connect); probe_log("P hooked connect"); }
+    p = dlsym(RTLD_DEFAULT, "send");
+    if (p) { MSHookFunction(p, (void *)probe_send_replace, (void **)&g_orig_send); probe_log("P hooked send"); }
+    p = dlsym(RTLD_DEFAULT, "recv");
+    if (p) { MSHookFunction(p, (void *)probe_recv_replace, (void **)&g_orig_recv); probe_log("P hooked recv"); }
+}
+
 __attribute__((constructor)) static void probe_init(void) {
     probe_log("=== PROBE LOADED pid=%d uid=%d ===", getpid(), getuid());
 #if !defined(__arm64e__)
     probe_install();
 #endif
     probe_hook_yoy_dec();
+    probe_hook_net();
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
