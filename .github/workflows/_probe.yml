@@ -3,6 +3,10 @@ on:
   workflow_dispatch:
 jobs:
   t:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-latest, ubuntu-latest]
     steps:
-      - run: echo hello
+      - run: uname -a
