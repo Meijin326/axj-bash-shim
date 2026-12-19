@@ -295,24 +295,22 @@ static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr
         probe_log("DEC EMPTY in=%p len=%ld -> 0", (void *)in, len);
         return 0;
     }
+    // 1.6.6: 回退到 1.5.3 的策略——无条件返回完整 71B fake。
+    // 1.6.2 引入的 cap 截断(len=64 只用 57B，缺 hs/ts)会让 App 校验响应字段失败，
+    // 触发 BoringSSL 断言(y+2112ec) → abort → 进不了版本页。1.5.3 的 71B 实测能进页面。
+    // 8 字节栈溢出落在 roundup16 的对齐余量里，1.5.3 长期验证未造成实际问题。
     if (out != 0) {
         uint8_t fb[2048];
-        long cap = len - 1;
-        const char *cand[3] = { "/var/mobile/axjprobe.fake", "/var/mobile/axjprobe.fake.short", "/var/mobile/axjprobe.fake.tiny" };
-        for (int ci = 0; ci < 3; ci++) {
-            int fd = open(cand[ci], O_RDONLY);
-            if (fd < 0) continue;
+        int fd = open("/var/mobile/axjprobe.fake", O_RDONLY);
+        if (fd >= 0) {
             long n = read(fd, fb, sizeof(fb) - 1);
             close(fd);
-            if (n <= 0) continue;
-            if (n > cap) {
-                probe_log("DEC FAKE_SKIP %s n=%ld cap=%ld", cand[ci], n, cap);
-                continue;
+            if (n > 0) {
+                memcpy((void *)out, fb, (size_t)n);
+                ((uint8_t *)out)[n] = 0;
+                probe_log("DEC FAKE len=%ld -> %ld [%.*s]", len, n, (int)(n > 100 ? 100 : n), (char *)fb);
+                return n;
             }
-            memcpy((void *)out, fb, (size_t)n);
-            ((uint8_t *)out)[n] = 0;
-            probe_log("DEC FAKE(%s) len=%ld cap=%ld -> %ld [%.*s]", cand[ci], len, cap, n, (int)(n > 100 ? 100 : n), (char *)fb);
-            return n;
         }
     }
     long r = g_orig_yoy_dec(in, len, key, iv, out);
@@ -507,29 +505,8 @@ static size_t probe_cccrypt_replace(int op, int alg, int options, const void *ke
 }
 
 static void (*g_orig_abort)(void);
-// 已知 App 网络层(BoringSSL)在假响应下会走断言，返回地址 y+0x2112ec / y+0x210e74
-// （调用链全在 y+1e8xxx..y+2e4xxx 的 C++ 网络库，与 JSON 解析无关）。
-// 对这些点直接跳过 abort，让 App 继续渲染页面。
 static void probe_abort_replace(void) {
-    void *bt[24];
-    int n = backtrace(bt, 24);
-    uintptr_t base = probe_yoy_base();
-    int skip = 0;
-    unsigned long hit = 0;
-    for (int i = 0; i < n; i++) {
-        uintptr_t a = (uintptr_t)bt[i];
-        if (base != 0 && a >= base && a < base + 0x600000) {
-            unsigned long off = (unsigned long)(a - base);
-            if (off == 0x2112ec || off == 0x2112f0 || off == 0x210e74 || off == 0x210e78) {
-                skip = 1; hit = off; break;
-            }
-        }
-    }
-    probe_log("ABORT pid=%d skip=%d hit=%lx", getpid(), skip, hit);
-    if (skip) {
-        probe_bt("abort-skip");
-        return;
-    }
+    probe_log("ABORT pid=%d", getpid());
     probe_bt("abort");
     if (g_orig_abort) g_orig_abort();
     _exit(134);
