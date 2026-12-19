@@ -148,6 +148,8 @@ static void *probe_thread(void *arg) {
 }
 
 #if !defined(__arm64e__)
+static uintptr_t probe_yoy_base(void);
+
 static void __attribute__((unused)) probe_dump_fp(uint64_t fp) {
     for (int k = 0; k < 16 && fp != 0; k++) {
         uint64_t prev = 0, lr = 0;
@@ -169,10 +171,13 @@ static void __attribute__((unused)) probe_sig(int sig, siginfo_t *info, void *uc
     uint64_t *x = (uint64_t *)&mc->__ss;
     uint64_t pc = x[32];
     uintptr_t b = probe_aclient_base();
-    probe_log("SIG %d pid=%d addr=%p pc=%llx base=%llx off=%llx",
+    uintptr_t yb = probe_yoy_base();
+    probe_log("SIG %d pid=%d addr=%p pc=%llx base=%llx off=%llx yoy=%llx yoff=%llx",
               sig, getpid(), info ? info->si_addr : NULL,
               (unsigned long long)pc, (unsigned long long)b,
-              (unsigned long long)(b ? (pc - b) : 0));
+              (unsigned long long)(b ? (pc - b) : 0),
+              (unsigned long long)yb,
+              (unsigned long long)(yb && pc >= yb && pc < yb + 0x800000 ? (pc - yb) : 0));
     probe_log("   x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x6=%llx x7=%llx",
               (unsigned long long)x[0], (unsigned long long)x[1], (unsigned long long)x[2],
               (unsigned long long)x[3], (unsigned long long)x[4], (unsigned long long)x[5],
@@ -292,6 +297,15 @@ static long probe_yoy_dec_replace(uintptr_t in, long len, uintptr_t key, uintptr
     }
     long r = g_orig_yoy_dec(in, len, key, iv, out);
     probe_log("DEC ret=%ld", r);
+    if (r > 0 && out != 0) {
+        probe_hex("plain", out, (size_t)(r < 160 ? r : 160));
+        char pb[200];
+        long pn = r < (long)sizeof(pb) - 1 ? r : (long)sizeof(pb) - 1;
+        if (probe_rd(out, pb, (size_t)pn)) {
+            pb[pn] = 0;
+            probe_log("DEC PLAIN [%s]", pb);
+        }
+    }
     return r;
 }
 
