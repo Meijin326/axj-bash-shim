@@ -278,6 +278,8 @@ static const char *kV27[] = {"27.0.1","27.0"};
 
 static id (*vp_orig_catalog)(id, SEL);
 
+static void vp_set_obj(id obj, const char *selName, id val);
+
 // 版本串 -> build（14..18 用 patch_dylib5.py 的真实表；17 组也在此列）
 static const char *vp_build_for_version(NSString *v) {
     if (v == nil) return NULL;
