@@ -706,12 +706,14 @@ static id vp_cell(id self, SEL _cmd, id tvObj, id indexPathObj) {
 }
 
 static void vp_didSelect(id self, SEL _cmd, id tvObj, id indexPathObj) {
+    // 1.6.7: 入口日志 + 去掉 multi 早退。iPad 上 VP_OFF_MULTI 的 slot 读到的值非 0
+    // （该偏移从 iPhone 分析，iPad 未有此 ivar），导致点选直接走原实现、合成列表失效。
+    vp_log("didSelect enter tv=%s ip=%s multi=%d",
+           [tvObj isKindOfClass:[UITableView class]] ? "TV" : object_getClassName(tvObj) ?: "?",
+           [indexPathObj isKindOfClass:[NSIndexPath class]] ? "IP" : object_getClassName(indexPathObj) ?: "?",
+           (int)vp_ivar_bool(self, VP_OFF_MULTI));
     @try {
-        // 多选模式走原实现（版本页是单选，这里只是保险）
-        if (vp_ivar_bool(self, VP_OFF_MULTI)) {
-            if (vp_orig_didSelect) vp_orig_didSelect(self, _cmd, tvObj, indexPathObj);
-            return;
-        }
+        // 版本页是单选，始终用合成列表处理（不再因 multi ivar 早退——iPad 上该偏移读到非0）
         NSArray *list = vp_entries(self);
         if (list != nil && [tvObj isKindOfClass:[UITableView class]] && [indexPathObj isKindOfClass:[NSIndexPath class]]) {
             UITableView *tv = (UITableView *)tvObj;
