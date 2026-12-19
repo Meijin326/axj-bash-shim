@@ -194,7 +194,15 @@ static void vo_maybe_reverse(id vc) {
     }
 
     NSUInteger n = [arr count];
-    if (n < 2) return;   // 还没构建完，下次再说
+    if (n < 2) {
+        static time_t last_n_log = 0;
+        time_t now = time(NULL);
+        if (now != last_n_log) {
+            last_n_log = now;
+            vo_log("groups n=%lu (class=%s) -> not built yet", (unsigned long)n, object_getClassName(arr));
+        }
+        return;   // 还没构建完，下次再说
+    }
 
     char before[2048];
     vo_join(arr, before, sizeof(before));

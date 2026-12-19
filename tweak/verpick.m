@@ -238,9 +238,17 @@ static NSInteger vp_major(NSString *label) {
 // 读取当前 _groups 并转换为显示用条目；不可用返回 nil（调用方回退原实现）
 static NSArray *vp_entries(id vc) {
     id groupsObj = vp_ivar_obj(vc, VP_OFF_GROUPS);
-    if (![groupsObj isKindOfClass:[NSArray class]]) return nil;
+    if (![groupsObj isKindOfClass:[NSArray class]]) {
+        static time_t last1 = 0; time_t now = time(NULL);
+        if (now != last1) { last1 = now; vp_log("entries nil: groups=%s off=%d", groupsObj ? object_getClassName(groupsObj) : "nil", (int)vp_slot(VP_OFF_GROUPS)); }
+        return nil;
+    }
     NSArray *groups = (NSArray *)groupsObj;
-    if (groups.count == 0) return nil;
+    if (groups.count == 0) {
+        static time_t last2 = 0; time_t now = time(NULL);
+        if (now != last2) { last2 = now; vp_log("entries nil: groups empty (off=%d)", (int)vp_slot(VP_OFF_GROUPS)); }
+        return nil;
+    }
 
     NSMutableArray *list = [NSMutableArray array];
     for (id g in groups) {
@@ -479,7 +487,9 @@ __attribute__((constructor)) static void vp_init(void) {
         m = class_getInstanceMethod(c, sel_registerName("tableView:didSelectRowAtIndexPath:"));
         if (m) { vp_orig_didSelect = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)vp_didSelect); }
 
-        vp_log("verpick installed (group off=%d block off=%d name off=%d)",
-               (int)vp_slot(VP_OFF_GROUPS), (int)vp_slot(VP_OFF_BLOCK), (int)vp_slot(VP_OFF_NAME));
+        vp_log("verpick installed (group off=%d block off=%d name off=%d) hooks: vd=%d ns=%d nr=%d tt=%d cc=%d ds=%d",
+               (int)vp_slot(VP_OFF_GROUPS), (int)vp_slot(VP_OFF_BLOCK), (int)vp_slot(VP_OFF_NAME),
+               vp_orig_viewDidLoad != NULL, vp_orig_numSections != NULL, vp_orig_numRows != NULL,
+               vp_orig_title != NULL, vp_orig_cell != NULL, vp_orig_didSelect != NULL);
     }
 }
